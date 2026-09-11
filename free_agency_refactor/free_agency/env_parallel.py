@@ -14,14 +14,14 @@ from pettingzoo import ParallelEnv
 from gymnasium.utils import seeding
 import pprint
 
-from .constants import LeagueConfig, N_PLAYER_COLS, HISTORY_WINDOW, CAP_HORIZON, TEAM, AGE
+from .constants import LeagueConfig, N_PLAYER_COLS, HISTORY_WINDOW, CAP_HORIZON, TEAM, AGE, POTENTIAL, LINEUP_OPTIONS, RS_PHASE, FREE_AGENCY_PHASE
 from .state import LeagueState, new_league_state, record_season_history, agent_to_team_id, initial_endowment
-# from .contracts import handle_signing, contract_update, make_action_mask
 from .contracts import submit_offer, resolve_offers, contract_update, make_action_mask, compute_cap_projection, make_free_agent_market_and_mapping, FREE_AGENT_MARKER, occlude_column
 from .rosters import rebuild_rosters, print_team_rosters
 from .player_lifecycle import player_update, run_rookie_draft
 from .season_sim import generate_exact_nba_schedule
-from .season_runner import simulate_and_reward_season_parallel
+from .season_runner import simulate_and_reward_season_parallel, run_game_simulation, update_win_records, get_and_apply_rewards
+from .lineups import decode_lineup_action, select_lineup
 
 nba_teams = [f"Placeholder Team {i}" for i in range(30)]  # swap for your real nba_teams list
 
@@ -46,10 +46,13 @@ class FreeAgencyEnv(ParallelEnv):
         self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
         self.g_list = generate_exact_nba_schedule(self.config.n_teams)
         self.season = 0
+        self.wins = np.zeros(self.config.n_teams, dtype=np.float32)
+        self.games_played = np.zeros(self.config.n_teams, dtype=np.float32)
         self.team_standing = {agent : self.config.n_teams // 2 for agent in self.possible_agents}
 
-        self.n_contract_actions = self.config.n_proper_actions
-        self.n_actions = self.n_contract_actions + 1
+        self.n_contract_actions = self.config.n_free_agency_actions
+        self.n_lineup_actions = self.config.n_lineup_options
+        self.n_actions = self.n_contract_actions + self.n_lineup_actions + 1
 
         # self.max_moves = 1_000
 
@@ -57,8 +60,8 @@ class FreeAgencyEnv(ParallelEnv):
     def observation_space(self, agent):
         return Dict({
                 "action_mask" : Box(low = 0, high = 1, shape = (self.n_actions, ), dtype = np.int8),
-                # "player_market": Box(low=0, high=np.inf,
-                #                       shape=(self.config.n_players, N_PLAYER_COLS), dtype=np.float32),
+                "phase" : Box(low = 0, high = 1, shape = (2, ), dtype = np.int32),
+                "games_played_pct" : Box(low = 0, high = 1, shape = (1,), dtype = np.float32),
                 "free_agents" : Box(low=-1, high=np.inf,
                                       shape=(
                                           self.config.n_free_agents,
@@ -94,8 +97,10 @@ class FreeAgencyEnv(ParallelEnv):
     def observe(self, agent):
         return {
             "action_mask": make_action_mask(self.league, self.config, agent, self.free_agents),
+            "phase" : self.league.phase,
+            "games_played_pct" : np.array([self.league.team_pct_played[agent]], dtype = np.float32),
             # "player_market": self.league.players.astype(np.float32),
-            "free_agents" : occlude_column(self.free_agents.astype(np.float32)),
+            "free_agents" : occlude_column(self.free_agents.astype(np.float32), POTENTIAL),
             "my_team": self.league.teams[agent].astype(np.float32),
             "my_team_rating": np.array([np.sum(self.league.teams[agent])], dtype=np.float32),
             "relative_team_strength" : np.array([self.rel_strength[agent]], dtype=np.float32),
@@ -119,7 +124,6 @@ class FreeAgencyEnv(ParallelEnv):
         # print("RESET")
         self.np_random, self.np_random_seed = seeding.np_random(seed)
 
-
         self.agents = self.possible_agents[:]
         self.rewards = {agent: 0 for agent in self.agents}
         self._cumulative_rewards = {agent: 0 for agent in self.agents}
@@ -140,6 +144,9 @@ class FreeAgencyEnv(ParallelEnv):
 
         self.num_moves = 0
         self.season = 0
+        self.wins = np.zeros(self.config.n_teams, dtype=np.float32)
+        self.games_played = np.zeros(self.config.n_teams, dtype=np.float32)
+
         self._history_mask = self._compute_history_mask()
         self.full_draft_order = self.possible_agents[:]
 
@@ -162,11 +169,12 @@ class FreeAgencyEnv(ParallelEnv):
         return True
 
     def step(self, actions):
-        # if self.num_moves % 5 == 0:
-        #     print(f"step {self.num_moves}")
         # If environment has no active agents, return empty dictionaries
         if not self.agents:
             return {}, {}, {}, {}, {}
+
+        # print(actions)
+        self.num_moves += 1
 
         # Lock in the list of agents participating in this step
         current_agents = self.agents[:]
@@ -175,55 +183,94 @@ class FreeAgencyEnv(ParallelEnv):
         self.terminations = {agent: False for agent in current_agents}
         self.truncations = {agent: False for agent in current_agents}
 
-        # Submit actions for active agents
-        for agent, action in actions.items():
-            if agent in current_agents:
-                submit_offer(self.league, self.config, agent, action, self.free_agent_mapping)
-
-        self.num_moves += 1
-        resolve_offers(self.league, self.config, self.np_random)
-        self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
-        self.ages = self.calculate_ages()
-        self.n_players_z = self.players_relative_z_score()
-        self.rel_strength = self.strength_relative_z_score()
-
-
-        # Truncation safety: prevent infinite free-agency loops
-        # stalled = self.num_moves >= self.max_moves and not self._league_ready()
-
-        if self._league_ready():
-            self._run_season_boundary()  # may overwrite self.terminations, keyed over possible_agents
-
-
-        # if stalled:
-        #     print("Stalled the simulation!")
-        #     for agent in current_agents:
-        #         self.truncations[agent] = True
-
-        # 2. Build output dicts scoped to current_agents, no matter what internal
-        #    state looks like. This is the ONLY place PettingZoo-facing dicts get built.
+        if (self.league.phase == RS_PHASE).all(): # If we are in league playing phase:
+            # print("League playing has started")
+            self.regular_season_flow(actions, current_agents)
+        elif (self.league.phase == FREE_AGENCY_PHASE).all(): # If we are in free agency
+            # print("Running free agency flow")
+            for action in list(actions.values()):
+                # The if condition below is a failsafe in case my action masking isn't working and agents end up
+                # Selecting actions that aren't allowed (lineup actions in place of free agency actions).
+                if action > (self.config.n_free_agency_actions + 1):
+                    print("CRITICAL!!! AGAIN, CRITICAL ERROR")
+                    print("I REPEAT, CRITICAL ERROR")
+                    print("SPECIFIED ACTION IS NOT A FREE AGENCY ACTION.")
+                    print(f"ACTION USED WAS {action}")
+            self.free_agency_flow(actions, current_agents)
+        
         observations = {agent: self.observe(agent) for agent in current_agents}
         rewards      = {agent: self.rewards.get(agent, 0.0) for agent in current_agents}
         terminations = {agent: self.terminations.get(agent, False) for agent in current_agents}
         truncations  = {agent: self.truncations.get(agent, False) for agent in current_agents}
         infos        = {agent: {} for agent in current_agents}
 
-        # 3. Update self.agents AFTER building output for step t
         self.agents = [
             agent for agent in current_agents
             if not (terminations[agent] or truncations[agent])
         ]
 
         return observations, rewards, terminations, truncations, infos
-        # if self._agent_selector.is_last():
-        #     resolve_offers(self.league, self.config, self.np_random)
-        #     if self._league_ready():
-        #         self._run_season_boundary()
-        #     else:
-        #         self._clear_rewards()
 
-        # self.agent_selection = self._agent_selector.next()
-        # self._accumulate_rewards()
+    def free_agency_flow(self, actions, current_agents):
+        # Submit actions for active agents
+        for agent, action in actions.items():
+            if agent in current_agents:
+                submit_offer(self.league, self.config, agent, action, self.free_agent_mapping)
+
+        resolve_offers(self.league, self.config, self.np_random)
+        self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
+        self.ages = self.calculate_ages()
+        self.n_players_z = self.players_relative_z_score()
+        self.rel_strength = self.strength_relative_z_score()
+        self.league.team_pct_played = {agent : 0.0 for agent in self.possible_agents}
+
+        if self._league_ready():
+            # self._run_season_boundary()  # may overwrite self.terminations, keyed over possible_agents
+            self.league.phase = RS_PHASE
+            # print(f"The percentage of games played by each team is {self.league.team_pct_played}")
+
+
+    def regular_season_flow(self, actions, current_agents):
+        # print(f"Hello there! We are in season {self.season}")
+        # print(f"The percentage of games played by each team is {self.league.team_pct_played}")
+        # Decode and apply action
+        for agent, action in actions.items():
+            if agent in current_agents:
+                # print(f"This is agent {agent}")
+                decoded_action = decode_lineup_action(action, self.n_contract_actions)
+                select_lineup(self.league, agent, decoded_action)
+
+        
+        self.wins, self.games_played = run_game_simulation(
+        self.league,
+        self.config,
+        self.g_list,
+        pct_to_play=0.2,
+        wins=self.wins,
+        games_played=self.games_played,
+        )
+
+        pct_played = self.games_played / 82
+        self.league.team_pct_played = {f"team_{agent}" : pct for agent, pct in enumerate(pct_played)}
+
+        # print("GP %:")
+        # print(self.league.team_pct_played)
+        update_win_records(self.league, self.wins, self.games_played)
+
+        if (pct_played == np.ones_like(pct_played)).all():
+            # print("Finished the season.")
+            self.full_draft_order, self.rewards, self.team_standing = get_and_apply_rewards(self.wins, self.rewards)
+
+            # print("Here is a look at the rewards:")
+            # print(self.rewards)
+            # print("And the respective standings:")
+            # print(self.team_standing)
+            self._setup_new_season()
+
+            self.league.phase = FREE_AGENCY_PHASE
+
+
+        # Switch to free agency again/next phase
 
 
     def calculate_ages(self):
@@ -270,15 +317,8 @@ class FreeAgencyEnv(ParallelEnv):
             for agent, roster in self.league.teams.items()
         }
         return self._relative_z(strength)
-        
-    def _run_season_boundary(self) -> None:
-        # print("Season boundary")
-        # self._clear_rewards()
 
-        self.full_draft_order, self.rewards, self.team_standing = simulate_and_reward_season_parallel(
-            self.league, self.config, self.g_list, self.agent_name_mapping, self.rewards
-        )
-
+    def _setup_new_season(self) -> None:
         for agent in self.possible_agents:                      
             record_season_history(
                 self.league, agent,                               
@@ -293,9 +333,13 @@ class FreeAgencyEnv(ParallelEnv):
                         n_to_retire=self.config.n_new_entrants_per_season)
         rebuild_rosters(self.league, self.config)
 
+        self.g_list = generate_exact_nba_schedule(self.config.n_teams)
+
         self.season += 1
         self._history_mask = self._compute_history_mask()
         self.num_moves = 0
+        self.wins = np.zeros_like(self.wins)
+        self.games_played = np.zeros_like(self.games_played)
 
         if self.season == self.config.n_seasons:
             for agent in self.possible_agents:
@@ -304,11 +348,45 @@ class FreeAgencyEnv(ParallelEnv):
             for agent in self.possible_agents:
                 self.terminations[agent] = False
 
-
-
     def _compute_history_mask(self):
         filled = min(self.season, self.config.history_window)
         mask = np.zeros(self.config.history_window, dtype=np.int8)
         if filled > 0:
             mask[-filled:] = 1
         return mask
+
+    
+    # def _run_season_boundary(self) -> None:
+    #     # print("Season boundary")
+    #     # self._clear_rewards()
+
+    #     self.full_draft_order, self.rewards, self.team_standing = simulate_and_reward_season_parallel(
+    #         self.league, self.config, self.g_list, self.agent_name_mapping, self.rewards
+    #     )
+
+    #     for agent in self.possible_agents:                      
+    #         record_season_history(
+    #             self.league, agent,                               
+    #             self.league.team_win_pct[agent],                  
+    #             float(np.sum(self.league.teams[agent])),          
+    #         )                                                      
+
+    #     player_update(self.league)
+    #     contract_update(self.league)
+    #     rebuild_rosters(self.league, self.config)
+    #     run_rookie_draft(self.league, self.config, self.full_draft_order,
+    #                     n_to_retire=self.config.n_new_entrants_per_season)
+    #     rebuild_rosters(self.league, self.config)
+
+    #     self.g_list = generate_exact_nba_schedule(self.config.n_teams)
+
+    #     self.season += 1
+    #     self._history_mask = self._compute_history_mask()
+    #     self.num_moves = 0
+
+    #     if self.season == self.config.n_seasons:
+    #         for agent in self.possible_agents:
+    #             self.terminations[agent] = True
+    #     else:
+    #         for agent in self.possible_agents:
+    #             self.terminations[agent] = False

@@ -28,7 +28,7 @@ def parse_season_data(standings, season):
         records.append({
             "team" : team,
             "win_pct" : w_pct_entry,
-            "gp" : gp,
+            "GP" : gp,
             "season" : make_season_string(season, for_api=False)
         })
 
@@ -47,4 +47,12 @@ all_seasons = pd.concat(all_seasons)
 
 all_seasons.to_csv("nhl_data.csv", index = False)
 
+#%%
+from plotnine import *
 
+
+(
+    ggplot(all_seasons, aes(x = "win_pct"))
+    + geom_density()
+    + facet_wrap("season")
+)

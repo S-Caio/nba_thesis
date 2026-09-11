@@ -9,7 +9,7 @@ No PettingZoo env required.
 """
 import numpy as np
 
-from .constants import LeagueConfig, RATING, TEAM, CONTRACT_LEN, SALARY, OFFERS
+from .constants import LeagueConfig, RATING, TEAM, CONTRACT_LEN, SALARY, OFFERS, RS_PHASE, FREE_AGENCY_PHASE
 from .state import LeagueState, agent_to_team_id
 
 
@@ -46,10 +46,10 @@ def decode_flat_action(action_idx: int, config: LeagueConfig) -> tuple[int, int,
 #     team_vec = state.teams[team]
 #     salary = state.team_salaries[team]
 
-#     action_map = config.action_map
+#     action_map_rs = config.action_map_rs
     
 #     # Check to see if signing doesn't exceed salary cap
-#     salary_values = config.salary_ranges[action_map[:, ACTION_SALARY]]
+#     salary_values = config.salary_ranges[action_map_rs[:, ACTION_SALARY]]
 
 #     min_salary = config.salary_ranges[0]
 #     is_min_contract = (salary_values == min_salary)
@@ -65,7 +65,7 @@ def decode_flat_action(action_idx: int, config: LeagueConfig) -> tuple[int, int,
 #         num_players_mask = np.zeros_like(salary_mask)
 
 #     # Check to see if player is in the market
-#     player_id_actions = action_map[:, ACTION_PLAYER_ID].astype(int)
+#     player_id_actions = action_map_rs[:, ACTION_PLAYER_ID].astype(int)
 #     available_players_mask = np.where(state.players[player_id_actions, TEAM] == FREE_AGENT_MARKER, 1, 0)
 
 #     mask_all = num_players_mask & salary_mask & available_players_mask
@@ -76,16 +76,16 @@ def decode_flat_action(action_idx: int, config: LeagueConfig) -> tuple[int, int,
 
 #     return mask_all
 
-def make_action_mask(state, config, team, free_agent_market):
+def make_action_mask_free_agency(state, config, team, free_agent_market):
     team_vec = state.teams[team]
     salary = state.team_salaries[team]
 
-    action_map = config.action_map
-    # print(f"Action map: {action_map}")
-    # print(action_map.shape)
+    action_map_rs = config.action_map_rs
+    # print(f"Action map: {action_map_rs}")
+    # print(action_map_rs.shape)
 
     # Check to see if signing doesn't exceed salary cap
-    salary_values = config.salary_ranges[action_map[:, ACTION_SALARY]]
+    salary_values = config.salary_ranges[action_map_rs[:, ACTION_SALARY]]
 
     min_salary = config.salary_ranges[0]
     is_min_contract = (salary_values == min_salary)
@@ -102,11 +102,11 @@ def make_action_mask(state, config, team, free_agent_market):
 
 
     # Check if spot in free agency is actually invalid
-    player_id_actions = action_map[:, ACTION_PLAYER_ID].astype(int)
+    player_id_actions = action_map_rs[:, ACTION_PLAYER_ID].astype(int)
     player_exists_mask = np.where(free_agent_market[player_id_actions, TEAM] != INVALID_MARKER, 1, 0)
 
     # Check to see if player is in the market
-    # player_id_actions = action_map[:, ACTION_PLAYER_ID].astype(int)
+    # player_id_actions = action_map_rs[:, ACTION_PLAYER_ID].astype(int)
     # free_agent_market = make_free_agent_market(state, config)
     # available_players_mask = np.where(free_agent_market[player_id_actions, TEAM] == FREE_AGENT_MARKER, 1, 0)
 
@@ -119,6 +119,23 @@ def make_action_mask(state, config, team, free_agent_market):
 
     return mask_all
 
+def make_action_mask(state, config, team, free_agent_market):
+    if (state.phase == FREE_AGENCY_PHASE).all(): # Free Agency
+        action_mask = make_action_mask_free_agency(state, config, team, free_agent_market)
+        phase_illegal_actions = np.zeros(config.n_lineup_options)
+
+        action_mask = np.append(action_mask, phase_illegal_actions)
+
+    elif (state.phase == RS_PHASE).all(): # In-season
+        action_mask = np.ones(config.n_lineup_options)
+        phase_illegal_actions = np.zeros((config.n_free_agency_actions + 1)) 
+
+        action_mask = np.append(phase_illegal_actions, action_mask) # Now what goes first is phase_illegal_actions, which outlaws free-agency moves
+    else:
+        raise ValueError(f"make_action_mask: unrecognized phase {state.phase!r} for team {team}")
+    
+    return action_mask
+
 
 
 def handle_signing(state: LeagueState, config: LeagueConfig, agent: str, action) -> None:
@@ -130,7 +147,7 @@ def handle_signing(state: LeagueState, config: LeagueConfig, agent: str, action)
     """
 
     # Skip if action is the "NULL" action
-    if action == config.n_proper_actions:
+    if action == config.n_free_agency_actions:
         return
 
     player_id, salary_idx, contract_len_idx = decode_flat_action(action, config)
@@ -210,7 +227,7 @@ def submit_offer(state: LeagueState, config: LeagueConfig, agent: str, action, f
     Record `agent`'s offer for this round; does NOT sign anyone.
     Same guard clauses as before, just deferred execution.
     """
-    if action == config.n_proper_actions:
+    if action == config.n_free_agency_actions:
         return  # NULL action -- no offer this round
 
     fa_slot, salary_idx, contract_len_idx = decode_flat_action(action, config)

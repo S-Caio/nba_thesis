@@ -12,6 +12,8 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
     """
     Expects the Dict observation space defined in FreeAgencyEnv:
         action_mask               : (n_actions,)
+        phase                     : (2, )
+        games_played_pct            : (1, )
         free_agents                : (n_free_agents, N_PLAYER_COLS)
         my_team                   : (players_per_team,)
         my_team_rating             : (1,)
@@ -49,8 +51,11 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
         self.players_per_team = self.orig_space["my_team"].shape[0]
         self.history_window = self.orig_space["win_pct_history"].shape[0]
         self.cap_horizon = self.orig_space["cap_projection"].shape[0]
+        self.phase_vec_size = self.orig_space["phase"].shape[0]
 
-        player_embed_dim = 32
+        # print(f"THE SIZE OF THE PHASE VECTOR IS: {self.phase_vec_size}")
+
+        player_embed_dim = 64
         conv_hidden = self.model_config.get("conv_hidden", 64)
 
         # Positional encoder over the ratings-sorted free-agent list.
@@ -69,11 +74,11 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
 
         # my_team_rating, win_pct, team_salary, standing, has_history,
         # relative_team_strength, n_players_team_relative,
-        # my_team_avg_age, n_players_team
-        scalar_dim = 9
+        # my_team_avg_age, n_players_team, games_played_pct
+        scalar_dim = 10
         history_input_dim = self.history_window * 3
         team_raw_dim = (
-            self.players_per_team + scalar_dim + history_input_dim + self.cap_horizon
+            self.players_per_team + scalar_dim + history_input_dim + self.cap_horizon + self.phase_vec_size
         )
         self.team_norm = nn.LayerNorm(team_raw_dim)
         self.team_encoder = nn.Sequential(
@@ -83,7 +88,7 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
             nn.LeakyReLU(),
         )
 
-        combined_dim = 128 + 128 + 32
+        combined_dim = 128 + 128 + 64
         self.trunk = nn.Sequential(
             nn.Linear(combined_dim, 256),
             nn.LeakyReLU(),
@@ -100,6 +105,8 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
         obs = batch[Columns.OBS]
 
         action_mask = obs["action_mask"].float()
+        phase = obs["phase"].float()
+        games_played_pct = obs["games_played_pct"].float()
         free_agents = obs["free_agents"].float()  # (B, n_free_agents, n_cols)
         my_team = obs["my_team"].float()
         my_team_rating = obs["my_team_rating"].float()
@@ -126,6 +133,7 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
         history_vars = torch.cat([win_pct_history, rating_history, history_mask], dim=-1)
         scalars = torch.cat(
             [
+                games_played_pct,
                 my_team_rating,
                 win_pct,
                 team_salary,
@@ -139,7 +147,7 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
             dim=-1,
         )
 
-        raw_team_context = torch.cat([my_team, scalars, history_vars, cap_projection], dim=-1)
+        raw_team_context = torch.cat([my_team, scalars, history_vars, cap_projection, phase], dim=-1)
         normed_team_context = self.team_norm(raw_team_context)
         team_feat = self.team_encoder(normed_team_context)
 

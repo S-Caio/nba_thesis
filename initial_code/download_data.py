@@ -81,7 +81,7 @@ def process_advanced_standings_metrics(df):
     return df, df_gini
 
 if __name__ == "__main__":
-    START_YEAR = 2010
+    START_YEAR = 2006
     END_YEAR = 2025
     # Fetch historical data (2010-11 to 2025-26)
     raw_df = fetch_nba_historical_data(start_year=START_YEAR, end_year=END_YEAR)

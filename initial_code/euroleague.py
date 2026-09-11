@@ -25,7 +25,8 @@ def get_and_clean_data(season, games, season_year):
         axis = 1)
 
     st["win_pct"] = st["win_pct"].apply(turn_pct_into_num)
-    st["season"] = season_year
+    next_season_short = str(season_year + 1)[-2:]
+    st["season"] = f"{season_year}-{next_season_short}"
     return st
 
 
@@ -43,3 +44,14 @@ df = pd.concat(records)
 
 df.to_csv("euroleague_data.csv", index = False)
 print("Scraped and saved EuroLeague data!")
+
+#%%
+
+from plotnine import *
+
+
+(
+    ggplot(df, aes(x = "win_pct"))
+    + geom_density()
+    + facet_wrap("season")
+)

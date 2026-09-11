@@ -26,6 +26,30 @@ HISTORY_WINDOW = 3
 CAP_HORIZON = 5
 
 
+LINEUP_A = np.array([35, 33, 33, 33, 30, 28, 17, 14, 9, 8])
+LINEUP_B = np.sort(LINEUP_A)
+LINEUP_C = np.array([38, 38, 36, 34, 33, 23, 20, 18, 0, 0])
+LINEUP_D = np.sort(LINEUP_C)
+
+
+LINEUP_A = LINEUP_A / np.sum(LINEUP_A)
+LINEUP_B = LINEUP_B / np.sum(LINEUP_B)
+LINEUP_C = LINEUP_C / np.sum(LINEUP_C)
+LINEUP_D = LINEUP_D / np.sum(LINEUP_D)
+
+LINEUP_OPTIONS = [
+    LINEUP_A, # "BALANCED WIN" 
+    LINEUP_B, # "BALANCED TANK" 
+    LINEUP_C, # "CONCENTRATED WIN"
+    LINEUP_D # "CONCENTRATED TANK"
+]
+
+NUM_LINEUP_OPTIONS = len(LINEUP_OPTIONS)
+
+FREE_AGENCY_PHASE = np.array([1, 0], dtype = np.int32)
+RS_PHASE = np.array([0, 1], dtype = np.int32)
+
+
 @dataclass
 class LeagueConfig:
     n_teams: int = 30
@@ -46,9 +70,9 @@ class LeagueConfig:
     n_new_entrants_per_season: int = 60
 
     # Season simulation
-    season_noise_scale: float = 7.0
+    season_noise_scale: float = 0.5
 
-    action_map: np.ndarray = field(init=False, repr=False)
+    action_map_rs: np.ndarray = field(init=False, repr=False)
 
     @property
     def n_free_agents(self) -> int:
@@ -61,15 +85,19 @@ class LeagueConfig:
             0:len(self.contract_lengths)
         ]
 
-        self.action_map = grid.reshape(3, -1).T
+        self.action_map_rs = grid.reshape(3, -1).T
 
     @property
     def n_players(self) -> int:
         return round((self.n_teams * self.players_per_team) * 1.3)
 
     @property
-    def n_proper_actions(self) -> int:
+    def n_free_agency_actions(self) -> int:
         return self.n_free_agents * len(self.salary_ranges) * len(self.contract_lengths)
+
+    @property
+    def n_lineup_options(self) -> int:
+        return NUM_LINEUP_OPTIONS
 
 
 

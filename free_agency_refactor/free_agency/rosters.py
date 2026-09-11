@@ -35,6 +35,8 @@ def rebuild_rosters(state: LeagueState, config: LeagueConfig) -> None:
             state.teams[agent][empty_slots[0]] = player[RATING]
             state.team_salaries[agent] += player[SALARY]
 
+    state.teams = {agent : np.sort(team_vec)[::-1] for agent, team_vec in state.teams.items()} # Sort by best player order
+
 
 def print_team_rosters(state: LeagueState, config: LeagueConfig,
                         agent_name_mapping: dict[str, str]) -> None:

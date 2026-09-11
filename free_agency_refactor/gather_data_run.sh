@@ -10,6 +10,9 @@
 LOG_DIR="./logs/gather_data"
 # ---------------------
 
+echo " Running data gathering"
+echo " Time:            $(date)"
+
 # Create logs directory if it doesn't exist
 mkdir -p "$LOG_DIR"
 

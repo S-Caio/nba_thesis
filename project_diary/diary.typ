@@ -729,6 +729,40 @@ Now I need to work on more diagnostics. One that would be good is to compute the
 I also need to show whether my seasons are closer to the old draft rule system or closer to the current paradigm. A plot showing the mean distance (with bootstrapped CI) of my seasons from the different systems would be good. 
 
 
+== September 5, 2026
+
+I clearly haven't been very diligent with writing on this diary. I also haven't been all that great with working on this at the pace I was working during August. Still, there was some good progress. Namely in the evaluation department. After a lot of playing around I have developed some important checks to see how well my simulations match up with reality. First, as a crude sanity check I calculate the distance in the win percentage distribution of real-life leagues vs my simulations. The leagues I currently use are: 
+- NBA (from 2006-2025)
+  - Obviously this is my target
+- NHL (from 2006 to 2025)
+  - This is another North-American sports league with around 30 teams and 82 games. It serves as a useful comparison point.
+  - I started the data collection in 2006 because that was the first season the NHL outlawed ties. That makes the win percentage calculation and Noll-Scully adjustment more similar to the NBA's style.
+- Euroleague (from 2015 to 2025)
+  - Another basketball league but with a shorter season and different incentives than the NBA (no draft). I could only use data from 2015 onwards because that was then they moved to a more "league-style" tournament. Otherwise it worked more like the Champions League, with teams being sectioned out into groups.
+
+And there have been a few developments in my target population. Namely, I think I will try to model the NBA before the draft-rule changes which began in 2019. This removes the play-in, the new CBA, and all sorts of complications which I can worry about later on. I will also have to adjust my newly-built evaluation scripts to assess fit in that era then, stripping out the 2019 to 2025 seasons as well.
+
+So using these leagues I was able to calculate the mean distance of my simulations against every real-life league. And the results are encouraging, showing that my simulations do indeed resemble the NBA more than any other league (@mean_distance_leagues) below. The 95% CI is ridiculously tight because I was able to make a lot of comparisons. For example, with 20 NBA seasons and 1000 episodes of 10 seasons each I was able to get $20000 dot 10000 = 200000$ comparisons for the NBA alone. This of course makes a crucial assumptions, which is that these seasons are iid draws from a distribution of seasons. I thought this was reasonable since the question I am asking is, essentially, how well does a randomly-selected simulated season match up with a randomly-selected real-life season in each of the leagues. I could create some sort of temporal dependence by looking at 3-season blocks, for example, but I think that is unecessary. I don't see why the _shape_ of seasons has to be temporally dependent on each other. While there is of course some strong persistence from season to season in which teams are at the top and which are at the bottom, the inherent shape of the distribution should not depend on a previous season, if we look at teams as exchangeable units. 
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/league_distances_bar_05_09_26.pdf", width : 75%),
+  caption: "Mean energy distance between simulations and leagues. Seasons treated individually as iid draws, without temporal dependence."
+) <mean_distance_leagues>
+
+However, all is not so bright. I also built that plot that looked at the energy distance within all scraped NBA seasons and compared against the distance that I get when I compare simmed vs real-life NBA seasons. There are naturally fewer comparisons to be made only within the realm of real-life NBA seasons, so the standard errors are reasonably large, but the evidence is strong that my current simulations do not approach the real NBA. This is shown in @mean_distance_within_nba below, where the simmed vs NBA distribution is clearly much to the right of the within-NBA distribution. In fact, we can put a number on this thanks to bootstrapping. I observed that the number of within-NBA mean distances that are lower than the simulations is around 98%. Clearly not such a great figure.
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/within_nba_vs_simmed_density_plot_05_09_26.pdf", width : 75%),
+  caption : "The densities of mean energy density when comparing NBA seasons to other NBA seasons, and simulations against NBA seasons, respectively."
+) <mean_distance_within_nba>
+
+However, this still gives me confidence. I know there is much more to do, and I expect that with some new features and some tuning I will be able to get a lot closer to real NBA seasons. 
+
+As a first step, I will now implement a mechanism in which teams can select the minutes that they give to each player. My question now is whether I should have some pre-selected minutes (which would make analysis simple and learning quite efficient) or something that allows players to fine-tune their lineups, like a slider for each player. Actually, think about that more, it would require a non-discrete action space, which wouldn't roll over well with my current simulation. I think the preset lineups might be the way to go. 
+
+
+
+
 #pagebreak()
 
 
@@ -751,8 +785,7 @@ I also need to show whether my seasons are closer to the old draft rule system o
 - Create league of opponents
 - $checkmark$ Make players care about salary $dot$ years, not just salary
 - $checkmark$ Add future cap hits into list of observables: salaries that we already know will be in the next few season's cap.
-- Make decay plot for real NBA
-- Use reward function to look at a decay plot x average reward during episode sort of plot.
+- Change evaluation scripts to only assess calibration based on the pre-2019 NBA. Would be a fairer test.
 - To think about: instead of using mean player embeddings, use some sort of team-conditioned attention that, given a team's current position in the market, highlights the most important players.
 
 

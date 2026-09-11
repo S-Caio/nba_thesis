@@ -11,40 +11,49 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import stats
 
-from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, OFFERS, POTENTIAL
+from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, OFFERS, POTENTIAL, LINEUP_A
 
 
 @dataclass
 class LeagueState:
     players: np.ndarray
     teams: dict[str, np.ndarray]
+    team_lineups: dict[str, np.ndarray]
     team_salaries: dict[str, float]
     team_win_pct: dict[str, float]
     team_has_history: dict[str, float]
     team_win_pct_history: dict[str, np.ndarray]   # NEW: fixed shape (K,) per agent
     team_rating_history: dict[str, np.ndarray]    # NEW: fixed shape (K,) per agent
+    team_pct_played : dict[str, float]
 
     offer_player: np.ndarray
     offer_salary_idx: np.ndarray
     offer_length_idx: np.ndarray
 
+    phase: np.ndarray
+
 
 def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> LeagueState:
     players = _generate_players(config.n_players)
     teams = {agent: np.zeros(config.players_per_team) for agent in possible_agents}
+    team_lineups = {agent: LINEUP_A for agent in possible_agents}
     team_salaries = {agent: 0.0 for agent in possible_agents}
     team_win_pct = {agent: 0.5 for agent in possible_agents}
     team_has_history = {agent: 0.0 for agent in possible_agents}
     team_win_pct_history = {agent: np.zeros(config.history_window, dtype=np.float32) for agent in possible_agents}
     team_rating_history = {agent: np.zeros(config.history_window, dtype=np.float32) for agent in possible_agents}
+    team_pct_played = {agent : 0.0 for agent in possible_agents}
 
     offer_player = -np.ones(config.n_teams, dtype=np.int64)
     offer_salary_idx = -np.ones(config.n_teams, dtype=np.int64)
     offer_length_idx = -np.ones(config.n_teams, dtype=np.int64)
+
+    phase = np.array([1, 0], dtype = np.int32)
     return LeagueState(
-        players, teams, team_salaries, team_win_pct, team_has_history,
-        team_win_pct_history, team_rating_history,
-        offer_player, offer_salary_idx, offer_length_idx
+        players, teams, team_lineups, team_salaries, team_win_pct, team_has_history,
+        team_win_pct_history, team_rating_history, team_pct_played,
+        offer_player, offer_salary_idx, offer_length_idx, 
+        phase
     )
 
 
@@ -81,10 +90,13 @@ def _generate_players(n_players: int, age_mean: float = 27, age_std: float = 4,
         potential,
         ]).T
 
-def agent_to_team_id(agent: str) -> int:
+def agent_to_team_id(agent: str, adjustment: bool = True) -> int:
     """The value stored in players[:, TEAM] for this agent's roster.
     1-indexed; 0 (FREE_AGENT_MARKER) means unsigned."""
-    return int(agent.split("_")[1]) + 1
+    if adjustment:
+        return int(agent.split("_")[1]) + 1
+    else:
+        return int(agent.split("_")[1])
 
 
 def pick_initial_players(config):

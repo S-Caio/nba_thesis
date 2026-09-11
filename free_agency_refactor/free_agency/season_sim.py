@@ -32,18 +32,34 @@ def generate_exact_nba_schedule(n_teams=30):
     return game_list
 
 
-def play_season(team_ratings, game_list, noise_scale, pct_played=1):
-    wins = np.zeros(len(team_ratings))
-    games_played = np.zeros(len(team_ratings))
+def play_season(
+    team_ratings,
+    game_list,
+    noise_scale,
+    pct_to_play=1/5,
+    wins=None,
+    games_played=None,
+):
+    wins = np.zeros(len(team_ratings)) if wins is None else wins
+    games_played = np.zeros(len(team_ratings)) if games_played is None else games_played
 
-    n_to_play = round(len(game_list) * pct_played)
+    # Number of games already simulated
+    n_games_played = int(np.sum(wins))
 
-    for game_id in range(n_to_play):
-        team_a, team_b = game_list[game_id]
+    # Number of games to simulate in this call
+    n_to_play = round(len(game_list) * pct_to_play)
+
+    # Select the next chunk of games
+    start = n_games_played
+    end = min(start + n_to_play, len(game_list))
+
+    games_to_play = game_list[start:end]
+
+    for team_a, team_b in games_to_play:
         diff = team_ratings[team_a] - team_ratings[team_b]
         noise = np.random.logistic(loc=0.0, scale=noise_scale)
 
-        if (diff + noise) > 0:
+        if diff + noise > 0:
             wins[team_a] += 1
         else:
             wins[team_b] += 1
@@ -54,17 +70,23 @@ def play_season(team_ratings, game_list, noise_scale, pct_played=1):
     return wins, games_played
 
 
-def draft_lottery():
+def draft_lottery(type = "old"):
     """
     NBA-style weighted lottery for the 14 non-playoff teams. Seed 0 is the
     worst record (best odds); seed 13 the best of the lottery teams.
     Top 4 picks are drawn via weighted sampling without replacement,
     renormalizing after each draw. Picks 5-14 follow seed order.
     """
-    weights = np.array([
-        140, 140, 140, 125, 105, 90, 75,
-        60, 45, 30, 20, 15, 10, 5
-    ], dtype=float)
+    if type == "old":
+        weights = np.array([
+                    250, 199, 156, 119, 88, 63, 43,
+                    28, 17, 11, 8, 7, 6, 5
+                ], dtype=float)
+    elif type == "curr":
+        weights = np.array([
+            140, 140, 140, 125, 105, 90, 75,
+            60, 45, 30, 20, 15, 10, 5
+        ], dtype=float)
 
     remaining = list(range(14))
     remaining_weights = weights.copy()

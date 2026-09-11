@@ -41,10 +41,11 @@ class StandingEntry:
 
 # --- 1. Game simulation ---------------------------------------------------
 
-def run_game_simulation(state: LeagueState, config: LeagueConfig, game_list):
+def run_game_simulation(state: LeagueState, config: LeagueConfig, game_list, pct_to_play, wins = None, games_played = None):
     """Compute each team's aggregate rating and simulate the season."""
-    team_ratings = [np.sum(state.teams[f"team_{i}"]) for i in range(config.n_teams)]
-    return play_season(team_ratings, game_list, noise_scale=config.season_noise_scale)
+    team_ratings = [state.teams[f"team_{i}"].dot(state.team_lineups[f"team_{i}"]) for i in range(config.n_teams)]
+    return play_season(team_ratings, game_list, noise_scale=config.season_noise_scale, pct_to_play=pct_to_play,
+                       wins = wins, games_played=games_played)
 
 
 # --- 2. Win record bookkeeping --------------------------------------------
@@ -54,7 +55,7 @@ def update_win_records(state: LeagueState, wins, games_played) -> None:
     for team_idx, total_wins in enumerate(wins):
         agent_name = f"team_{team_idx}"
         team_games = games_played[team_idx]
-        state.team_win_pct[agent_name] = total_wins / team_games if team_games > 0 else 0.5
+        state.team_win_pct[agent_name] = total_wins / team_games if team_games > 0 else 0.0
         state.team_has_history[agent_name] = 1.0
 
 
@@ -133,12 +134,12 @@ def print_standings(standings: list[StandingEntry], agent_name_mapping: dict[str
 
 def simulate_and_reward_season(state: LeagueState, config: LeagueConfig,
                                 game_list, agent_name_mapping: dict[str, str],
-                                rewards: dict[str, float]) -> tuple[tuple[str], dict[str, int]]:
+                                rewards: dict[str, float], lottery_type: str = "old") -> tuple[tuple[str], dict[str, int]]:
     """Same public signature as before -- env.py doesn't need to change."""
     wins, games_played = run_game_simulation(state, config, game_list)
     update_win_records(state, wins, games_played)
 
-    _, order_dict = draft_lottery()
+    _, order_dict = draft_lottery(type = lottery_type)
     standings, standings_dict = build_standings(wins, order_dict)
 
     # print_standings(standings, agent_name_mapping)
@@ -167,4 +168,11 @@ def simulate_and_reward_season_parallel(state: LeagueState, config: LeagueConfig
     full_draft_order, rewards = apply_standings_parallel(standings, rewards)
 
     # print_standings(standings, agent_name_mapping)
+    return full_draft_order, rewards, standings_dict
+
+
+def get_and_apply_rewards(wins, rewards):
+    _, order_dict = draft_lottery()
+    standings, standings_dict = build_standings(wins, order_dict)
+    full_draft_order, rewards = apply_standings_parallel(standings, rewards)
     return full_draft_order, rewards, standings_dict
