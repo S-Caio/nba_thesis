@@ -760,6 +760,42 @@ However, this still gives me confidence. I know there is much more to do, and I 
 
 As a first step, I will now implement a mechanism in which teams can select the minutes that they give to each player. My question now is whether I should have some pre-selected minutes (which would make analysis simple and learning quite efficient) or something that allows players to fine-tune their lineups, like a slider for each player. Actually, think about that more, it would require a non-discrete action space, which wouldn't roll over well with my current simulation. I think the preset lineups might be the way to go. 
 
+== September 12, 2026
+
+I spent some time trying to implement the preset lineup options, and the end-result basically says that I have failed, so far. It has completely derailed any form of tanking that I had going earlier on. Now my seasons are pretty much all bell-shaped. To be fair, I only had the humped shape before because of season 0, but even that is gone now. Here is a little review of what I did.
+
+I created four lineup options:
+```
+LINEUP_A = np.array([35, 33, 33, 33, 30, 28, 17, 14, 9, 8]) --> Balanced win
+LINEUP_B = np.sort(LINEUP_A) # [8, 9, 14, 17, 28, 30, 33, 33, 33, 35] --> Balanced tank
+LINEUP_C = np.array([38, 38, 36, 34, 33, 23, 20, 18, 0, 0]) --> Concentrated win
+LINEUP_D = np.sort(LINEUP_C) # [0, 0, 18, 20, 23, 33, 34, 36, 38, 38] --> Concentrated tank
+```
+Which, admittedly, is pretty extreme, especially for the tanking options. I wanted that though. I wanted teams to have the option to go absolutely ballistic with their tanking if they wanted to. Instead what I found was this:
+
+#figure(
+  image("figs/plot_pick_share_by_step.png", width : 75%),
+  caption : "Concentrated win is the most common option"
+)
+
+Basically every team picked the concentrated win option. Any form of tanking was, in essence, simulation noise. The season density plots don't look much better:
+
+#figure(
+  image("figs/season_densities_sep_12.png", width : 75%),
+  caption : "No bumps. No bi-modality"
+)
+
+I need to find a way to make tanking a reality. There are a couple basic checks I should conduct:
+- First of all, are the *parameter choices* good? Things like the $sigma$ of game simulations, for example. I have made some basic checks in this department, but it is hard to measure the "best" choice.
+- What is happening to the *rookies* that are inducted into my environment? If a team is full do they just go to the free agent market? Is there where most of them end up? Do teams have enough slots open at the end of the season?
+
+And then I need to think of other mechanisms that I can implement:
+- More *lineup options*; something less extreme, perhaps.
+- *Salary cap* rules: allow teams to go over the cap but punish them for doing so. I could also make this even more severe if the team is a repeater in tax terms. This requires trudging through some complicated tax rules. I also need to keep in mind that teams in real life have good options for avoiding the tax, such as trades, which are non-existent in my system. If I implemented tax rules I will probably see less uptake of them than in real life, since it is harder to get out of in my simulation than it is in real life. As a second-order effect, teams might not engage in it so much.
+- I could also make agents with *varied discount rates*. I want to implement this at some point anyway, as it is very cool, but it requires significant engineering. Ray RLlib doesn't support it by default so I might have to modify Ray RLLib's actual source code. I wonder if there is a good way to do this that doesn't require significant modification.
+- Building on the *varied discount rate* idea, I could also use my initial training to, in essence, just collect a bunch of sample of agent exploration. I could even do this multiple times with different discount rates to represent different ways of incentives and widen the surface area of incentives I observe. Then I can apply some off-policy algorithm which I can more easily tune for my desired discount rate. 
+
+
 
 
 

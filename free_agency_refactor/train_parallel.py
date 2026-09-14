@@ -51,6 +51,7 @@ if __name__ == "__main__":
             train_batch_size=512,
             minibatch_size=512, 
             num_epochs=5,
+            gamma = 0.997
         )
         .experimental(_disable_preprocessor_api=True)
         .env_runners(

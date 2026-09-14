@@ -83,6 +83,45 @@ def churn_player_pool(state: LeagueState, n_to_retire: int = 60) -> np.ndarray:
     return retire_idx
 
 
+def find_cuttable_player(state: LeagueState, config: LeagueConfig, agent: str) -> int | None:
+    """
+    Find the best candidate to waive from `agent`'s roster to make room
+    for a rookie: oldest + lowest-rated, using rank rather than raw value
+    so age and rating don't need to be on comparable scales.
+
+    Returns None if the team has no signed players at all (shouldn't
+    happen if is_roster_full is true, but guarded defensively).
+    """
+    team_id = int(agent.split("_")[1]) + 1
+    on_team = np.where(state.players[:, TEAM] == team_id)[0]
+    if len(on_team) == 0:
+        return None
+
+    ages = state.players[on_team, AGE]
+    ratings = state.players[on_team, RATING]
+
+    age_rank = np.argsort(np.argsort(ages))          # oldest -> highest rank
+    rating_rank = np.argsort(np.argsort(-ratings))   # lowest rating -> highest rank
+
+    cut_priority = config.AGE_WEIGHT * age_rank + config.RATING_WEIGHT * rating_rank
+    worst_local = np.argmax(cut_priority)
+    return int(on_team[worst_local])
+
+
+def cut_player(state: LeagueState, player_idx: int) -> None:
+    """
+    Waive a signed player: return them to the open market by clearing
+    their TEAM/SALARY/CONTRACT_LEN fields on the players array.
+
+    This only touches the source of truth. `state.teams` and
+    `state.team_salaries` go stale until `rebuild_rosters` is called --
+    by design, so a batch of cuts during the draft doesn't pay the cost
+    of rebuilding those derived views after every single cut.
+    """
+    state.players[player_idx, TEAM] = 0.0  # FREE_AGENT_MARKER
+    state.players[player_idx, SALARY] = 0.0
+    state.players[player_idx, CONTRACT_LEN] = 0.0
+
 def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
                          full_draft_order: list[str], rookie_idx: np.ndarray) -> None:
     """
@@ -104,17 +143,33 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
     team_counts = get_team_counts(state, config)
 
     pick_num = 0
+    forfeited_picks = 0
     for _round_num in range(2):
         for agent in full_draft_order:
             if pick_num >= n_rookies:
                 break
 
             is_roster_full = team_counts[agent] >= config.players_per_team
-            is_cap_broken = state.team_salaries[agent] + config.rookie_salary > config.salary_cap
+            # is_cap_broken = state.team_salaries[agent] + config.rookie_salary > config.salary_cap
 
-            if is_roster_full or is_cap_broken:
-                pick_num += 1
-                continue
+            # New behaviour: if roster full, find player that is old and not so great in terms of ability. Cut him and replace him by rookie.
+            if is_roster_full:
+                cut_idx = find_cuttable_player(state, config, agent)
+                if cut_idx is None:
+                    # No one available to waive (shouldn't normally happen
+                    # if roster is full) -- fall back to the old behavior.
+                    forfeited_picks += 1
+                    pick_num += 1
+                    continue
+
+                cut_player(state, cut_idx)
+                team_counts[agent] -= 1
+
+            # Old behaviour: if roster full, rookie goes to free agency.
+            # if is_roster_full:
+            #     forfeited_picks += 1
+            #     pick_num += 1
+            #     continue
 
             player_idx = sorted_rookie_idx[pick_num]
             agent_numeric_idx = int(agent.split("_")[1])
@@ -127,10 +182,13 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
 
             pick_num += 1
 
+    return forfeited_picks
+
 
 def run_rookie_draft(state: LeagueState, config: LeagueConfig, full_draft_order: list[str],
                     n_to_retire: int = 60) -> None:
     """Thin orchestrator, kept for backward compatibility with env.py's
     existing call site -- same signature and behavior as before."""
     rookie_idx = churn_player_pool(state, n_to_retire=n_to_retire)
-    assign_rookie_draft(state, config, full_draft_order, rookie_idx)
+    fortfeited_picks = assign_rookie_draft(state, config, full_draft_order, rookie_idx)
+    return fortfeited_picks

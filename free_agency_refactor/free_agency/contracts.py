@@ -227,8 +227,8 @@ def submit_offer(state: LeagueState, config: LeagueConfig, agent: str, action, f
     Record `agent`'s offer for this round; does NOT sign anyone.
     Same guard clauses as before, just deferred execution.
     """
-    if action == config.n_free_agency_actions:
-        return  # NULL action -- no offer this round
+    if action >= config.n_free_agency_actions:
+        return  # NULL action OR chose an action not appropriate for the phase. -- no offer this round
 
     fa_slot, salary_idx, contract_len_idx = decode_flat_action(action, config)
     # print(action)

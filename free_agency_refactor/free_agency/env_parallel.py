@@ -146,6 +146,8 @@ class FreeAgencyEnv(ParallelEnv):
         self.season = 0
         self.wins = np.zeros(self.config.n_teams, dtype=np.float32)
         self.games_played = np.zeros(self.config.n_teams, dtype=np.float32)
+        self.playing_iter_counter = 0
+        self.forfeited_picks = 0
 
         self._history_mask = self._compute_history_mask()
         self.full_draft_order = self.possible_agents[:]
@@ -184,7 +186,6 @@ class FreeAgencyEnv(ParallelEnv):
         self.truncations = {agent: False for agent in current_agents}
 
         if (self.league.phase == RS_PHASE).all(): # If we are in league playing phase:
-            # print("League playing has started")
             self.regular_season_flow(actions, current_agents)
         elif (self.league.phase == FREE_AGENCY_PHASE).all(): # If we are in free agency
             # print("Running free agency flow")
@@ -223,6 +224,7 @@ class FreeAgencyEnv(ParallelEnv):
         self.n_players_z = self.players_relative_z_score()
         self.rel_strength = self.strength_relative_z_score()
         self.league.team_pct_played = {agent : 0.0 for agent in self.possible_agents}
+        self.playing_iter_counter = 0
 
         if self._league_ready():
             # self._run_season_boundary()  # may overwrite self.terminations, keyed over possible_agents
@@ -250,6 +252,8 @@ class FreeAgencyEnv(ParallelEnv):
         games_played=self.games_played,
         )
 
+        self.playing_iter_counter += 1 # To track where changes to lineups were made
+
         pct_played = self.games_played / 82
         self.league.team_pct_played = {f"team_{agent}" : pct for agent, pct in enumerate(pct_played)}
 
@@ -268,9 +272,6 @@ class FreeAgencyEnv(ParallelEnv):
             self._setup_new_season()
 
             self.league.phase = FREE_AGENCY_PHASE
-
-
-        # Switch to free agency again/next phase
 
 
     def calculate_ages(self):
@@ -329,8 +330,9 @@ class FreeAgencyEnv(ParallelEnv):
         player_update(self.league)
         contract_update(self.league)
         rebuild_rosters(self.league, self.config)
-        run_rookie_draft(self.league, self.config, self.full_draft_order,
+        forfeited_picks_local = run_rookie_draft(self.league, self.config, self.full_draft_order,
                         n_to_retire=self.config.n_new_entrants_per_season)
+        self.forfeited_picks += forfeited_picks_local
         rebuild_rosters(self.league, self.config)
 
         self.g_list = generate_exact_nba_schedule(self.config.n_teams)

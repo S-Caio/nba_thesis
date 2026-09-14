@@ -70,7 +70,11 @@ class LeagueConfig:
     n_new_entrants_per_season: int = 60
 
     # Season simulation
-    season_noise_scale: float = 0.5
+    season_noise_scale: float = 0.7
+
+    # For cutting surplus players when drafting
+    AGE_WEIGHT = 1.0
+    RATING_WEIGHT = 1.2
 
     action_map_rs: np.ndarray = field(init=False, repr=False)
 

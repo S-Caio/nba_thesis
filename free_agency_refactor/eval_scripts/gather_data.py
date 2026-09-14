@@ -97,6 +97,7 @@ class BatchedEpisodeSampler:
             obs_list.append(obs)
 
         records = [[] for _ in range(n)]
+        forfeited_picks_list = [[] for _ in range(n)]
         active = list(range(n))  # positions still running
 
         while active:
@@ -117,6 +118,12 @@ class BatchedEpisodeSampler:
                             "win_pct": obs_list[i][team]["win_pct"][0],
                         })
 
+                    forfeited_picks_list[i].append({
+                        "episode" : episode_ids[i],
+                        "season" : env.season - 1,
+                        "forfeited_picks" : env.forfeited_picks
+                    })
+
                 new_obs, rewards, terminations, truncations, infos = env.step(actions_list[pos])
                 obs_list[i] = new_obs
 
@@ -130,9 +137,21 @@ class BatchedEpisodeSampler:
                             "season": env.season - 1,
                             "win_pct": new_obs[team]["win_pct"][0],
                         })
+
+                    forfeited_picks_list[i].append({
+                        "episode" : episode_ids[i],
+                        "season" : env.season - 1,
+                        "forfeited_picks" : env.forfeited_picks
+                    })
             active = still_active
 
-        return [r for env_records in records for r in env_records]
+        # return [r for env_records in records for r in env_records]
+        return {
+                "records": [r for env_records in records for r in env_records],
+                "forfeited_picks": [
+                    r for env_records in forfeited_picks_list for r in env_records
+                ]
+            }
 
 
 #%%
@@ -164,14 +183,32 @@ if __name__ == "__main__":
     futures = [workers[wi].run_episode_batch.remote(chunk) for wi, chunk in chunks]
     results = ray.get(futures)  # list of lists of records
 
-    all_records = [record for batch_records in results for record in batch_records]
+    all_records = [
+    record
+    for batch in results
+    for record in batch["records"]
+    ]   
+
+    all_forfeited_picks = [
+        record
+        for batch in results
+        for record in batch["forfeited_picks"]
+    ]
+
     df = pd.DataFrame(all_records)
+    forfeited_df = pd.DataFrame(all_forfeited_picks)
 
-    end = time.time()
-    print(f"Time with ray initialisation: {end - start}")
-    print(f"Time w/o ray initialisation {end - start_no_init}")
-
-    print(df.head())
     df.to_csv("generated_data/episode_data.csv", index=False)
+    forfeited_df.to_csv("generated_data/forfeited_picks.csv", index=False)
 
-    ray.shutdown()
+    # all_records = [record for batch_records in results for record in batch_records]
+    # df = pd.DataFrame(all_records)
+
+    # end = time.time()
+    # print(f"Time with ray initialisation: {end - start}")
+    # print(f"Time w/o ray initialisation {end - start_no_init}")
+
+    # print(df.head())
+    # df.to_csv("generated_data/episode_data.csv", index=False)
+
+    # ray.shutdown()

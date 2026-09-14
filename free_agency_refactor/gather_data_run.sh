@@ -17,3 +17,7 @@ echo " Time:            $(date)"
 mkdir -p "$LOG_DIR"
 
 python -u "eval_scripts/gather_data.py"
+echo "Finished gather_data.py"
+
+python -u "eval_scripts/gather_lineups.py"
+echo "FINISHED ALL SCRIPTS(!)"
