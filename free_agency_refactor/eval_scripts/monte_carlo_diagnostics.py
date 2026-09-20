@@ -2,6 +2,9 @@
 import pandas as pd
 import numpy as np
 from plotnine import *
+from datetime import datetime
+
+today = datetime.today().strftime("%d_%m_%y")
 
 #%%
 
@@ -110,7 +113,7 @@ density_df = pd.concat(
 
 #%%
 
-(
+p_all_densities = (
     ggplot()
     + geom_line(
         data=episode_density_df,
@@ -121,7 +124,7 @@ density_df = pd.concat(
         ),
         color="#6BAFD67B",
         alpha=0.001,
-        size=0.5,
+        size=0.05,
     )
     + geom_line(
         data=overall_density_df,
@@ -143,6 +146,10 @@ density_df = pd.concat(
     + theme(figure_size = (16, 10))
 )
 
+p_all_densities.show()
+
+p_all_densities.save(f"generated_plots/all_densities_{today}.pdf")
+
 #%%
 # p_facet_season = (
 #     ggplot(df, aes(x="win_pct"))
@@ -158,22 +165,24 @@ density_df = pd.concat(
 #     )
 #     + facet_wrap("~factor(season)")
 # )
+
+# p_facet_season
 # 
 # 
 # (
 
-# (
-#     ggplot(df, aes(x = "win_pct"))
-#     + geom_density(
-#         aes(group = "episode"),
-#         color = "#6EA4D361",
-#         alpha=0.05,
-#         size = 0.6,
-#         n = 100
-#         )
-#     + geom_density(color = "navy", size = 1.5, alpha = 0.3)
-#     + facet_wrap("~season")
-# )
+(
+    ggplot(df, aes(x = "win_pct"))
+    + geom_density(
+        aes(group = "episode"),
+        color = "#6EA4D361",
+        alpha=0.05,
+        size = 0.6,
+        n = 100
+        )
+    + geom_density(color = "navy", size = 1.5, alpha = 0.3)
+    + facet_wrap("~season")
+)
 
 # p_facet_season.show()
 

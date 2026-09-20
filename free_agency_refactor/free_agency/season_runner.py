@@ -25,6 +25,7 @@ from .constants import LeagueConfig
 from .state import LeagueState
 from .season_sim import play_season, draft_lottery, seed_position
 from .utils import reward_func  # your existing reward-shaping function
+from .parameters import ParameterHolder
 
 PLAYOFF_CUTOFF = 16  # positions 1-16 make the playoffs; matches the original
 
@@ -39,12 +40,22 @@ class StandingEntry:
     made_playoffs: bool
 
 
+def calc_adj_team_ratings(state, config, lineup_dict):
+    adj_team_ratings = {}
+    for agent_id in range(config.n_teams):
+        agent = f"team_{agent_id}"
+        adj_team_ratings[agent] = state.teams[agent].dot(lineup_dict[agent])
+
+    return adj_team_ratings
+
 # --- 1. Game simulation ---------------------------------------------------
 
-def run_game_simulation(state: LeagueState, config: LeagueConfig, game_list, pct_to_play, wins = None, games_played = None):
+def run_game_simulation(state: LeagueState, config: LeagueConfig, parameters: ParameterHolder, game_list, pct_to_play, wins = None, games_played = None):
     """Compute each team's aggregate rating and simulate the season."""
-    team_ratings = [state.teams[f"team_{i}"].dot(state.team_lineups[f"team_{i}"]) for i in range(config.n_teams)]
-    return play_season(team_ratings, game_list, noise_scale=config.season_noise_scale, pct_to_play=pct_to_play,
+    # team_ratings = [state.teams[f"team_{i}"].dot(state.team_lineups[f"team_{i}"]) for i in range(config.n_teams)]
+    state.team_adj_rating = calc_adj_team_ratings(state, config, state.team_lineups)
+    team_ratings = list(state.team_adj_rating.values())
+    return play_season(team_ratings, game_list, noise_scale = parameters.season_noise_scale, pct_to_play=pct_to_play,
                        wins = wins, games_played=games_played)
 
 
@@ -59,9 +70,22 @@ def update_win_records(state: LeagueState, wins, games_played) -> None:
         state.team_has_history[agent_name] = 1.0
 
 
+
+def get_standings_simple(win_pct_dict):
+    rankings = {
+        team: rank
+        for rank, (team, pct) in enumerate(
+            sorted(win_pct_dict.items(), key=lambda x: x[1], reverse=True),
+            start=1
+        )
+    }
+
+    return rankings
+
+
 # --- 3. Standings / rewards / draft order (pure, testable) ---------------
 
-def build_standings(wins, order_dict: dict[int, int]) -> tuple[list[StandingEntry], dict[str, int]]:
+def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolder) -> tuple[list[StandingEntry], dict[str, int]]:
     """
     Pure function: given each team's win total and a lottery result
     (seed -> pick number), returns the full ranked standings with rewards
@@ -79,7 +103,7 @@ def build_standings(wins, order_dict: dict[int, int]) -> tuple[list[StandingEntr
 
         reward_val = reward_func(position)
         if made_playoffs:
-            # reward_val = reward_func(position)
+            reward_val += parameters.playoff_bonus
             draft_position = 31 - position
         else:
             draft_seed = seed_position(position)
@@ -171,8 +195,8 @@ def simulate_and_reward_season_parallel(state: LeagueState, config: LeagueConfig
     return full_draft_order, rewards, standings_dict
 
 
-def get_and_apply_rewards(wins, rewards):
+def get_and_apply_rewards(wins, rewards, parameters):
     _, order_dict = draft_lottery()
-    standings, standings_dict = build_standings(wins, order_dict)
+    standings, standings_dict = build_standings(wins, order_dict, parameters)
     full_draft_order, rewards = apply_standings_parallel(standings, rewards)
     return full_draft_order, rewards, standings_dict

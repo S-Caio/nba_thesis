@@ -26,23 +26,37 @@ HISTORY_WINDOW = 3
 CAP_HORIZON = 5
 
 
-LINEUP_A = np.array([35, 33, 33, 33, 30, 28, 17, 14, 9, 8])
-LINEUP_B = np.sort(LINEUP_A)
-LINEUP_C = np.array([38, 38, 36, 34, 33, 23, 20, 18, 0, 0])
-LINEUP_D = np.sort(LINEUP_C)
+# LINEUP_A = np.array([35, 33, 33, 33, 30, 28, 17, 14, 9, 8])
+# LINEUP_B = np.sort(LINEUP_A)
+# LINEUP_C = np.array([38, 38, 36, 34, 33, 23, 20, 18, 0, 0])
+# LINEUP_D = np.sort(LINEUP_C)
 
 
-LINEUP_A = LINEUP_A / np.sum(LINEUP_A)
-LINEUP_B = LINEUP_B / np.sum(LINEUP_B)
-LINEUP_C = LINEUP_C / np.sum(LINEUP_C)
-LINEUP_D = LINEUP_D / np.sum(LINEUP_D)
+# LINEUP_A = LINEUP_A / np.sum(LINEUP_A)
+# LINEUP_B = LINEUP_B / np.sum(LINEUP_B)
+# LINEUP_C = LINEUP_C / np.sum(LINEUP_C)
+# LINEUP_D = LINEUP_D / np.sum(LINEUP_D)
 
-LINEUP_OPTIONS = [
-    LINEUP_A, # "BALANCED WIN" 
-    LINEUP_B, # "BALANCED TANK" 
-    LINEUP_C, # "CONCENTRATED WIN"
-    LINEUP_D # "CONCENTRATED TANK"
-]
+# LINEUP_OPTIONS = [
+#     LINEUP_A, # "BALANCED WIN" 
+#     LINEUP_B, # "BALANCED TANK" 
+#     LINEUP_C, # "CONCENTRATED WIN"
+#     LINEUP_D # "CONCENTRATED TANK"
+# ]
+
+MODEL_BEST_LINEUP = np.array([38, 36, 33, 30, 27, 23, 20, 16, 12, 5])
+MODEL_BEST_LINEUP = MODEL_BEST_LINEUP / MODEL_BEST_LINEUP.sum()
+MODEL_WORST_LINEUP = MODEL_BEST_LINEUP[::-1]
+
+def lineup_interpolator(best_lineup, worst_lineup, weight):
+    return best_lineup * weight + (1 - weight) * worst_lineup
+
+WEIGHTS = np.linspace(0.0, 1.0, 21)
+LINEUP_OPTIONS = []
+for i, w in enumerate(WEIGHTS):
+    lineup = lineup_interpolator(MODEL_BEST_LINEUP, MODEL_WORST_LINEUP, w)
+    # lineup = lineup / lineup.sum()
+    LINEUP_OPTIONS.append(lineup)
 
 NUM_LINEUP_OPTIONS = len(LINEUP_OPTIONS)
 
@@ -70,7 +84,7 @@ class LeagueConfig:
     n_new_entrants_per_season: int = 60
 
     # Season simulation
-    season_noise_scale: float = 0.7
+    # season_noise_scale: float = 0.7
 
     # For cutting surplus players when drafting
     AGE_WEIGHT = 1.0

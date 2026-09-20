@@ -20,8 +20,9 @@ from .contracts import submit_offer, resolve_offers, contract_update, make_actio
 from .rosters import rebuild_rosters, print_team_rosters
 from .player_lifecycle import player_update, run_rookie_draft
 from .season_sim import generate_exact_nba_schedule
-from .season_runner import simulate_and_reward_season_parallel, run_game_simulation, update_win_records, get_and_apply_rewards
+from .season_runner import simulate_and_reward_season_parallel, run_game_simulation, update_win_records, get_and_apply_rewards, get_standings_simple
 from .lineups import decode_lineup_action, select_lineup
+from .parameters import ParameterHolder, draw_new_parameters
 
 nba_teams = [f"Placeholder Team {i}" for i in range(30)]  # swap for your real nba_teams list
 
@@ -29,7 +30,8 @@ nba_teams = [f"Placeholder Team {i}" for i in range(30)]  # swap for your real n
 class FreeAgencyEnv(ParallelEnv):
     metadata = {"render_modes": ["human"], "name": "nba_free_agency_v1"}
 
-    def __init__(self, render_mode=None, config: LeagueConfig | None = None):
+    def __init__(self, render_mode=None, config: LeagueConfig | None = None, 
+                 parameters: ParameterHolder | None = None, persist_params = True):
         self.config = config or LeagueConfig()
         self.possible_agents = [f"team_{i}" for i in range(self.config.n_teams)]
         self.agents = [f"team_{i}" for i in range(self.config.n_teams)]
@@ -53,6 +55,10 @@ class FreeAgencyEnv(ParallelEnv):
         self.n_contract_actions = self.config.n_free_agency_actions
         self.n_lineup_actions = self.config.n_lineup_options
         self.n_actions = self.n_contract_actions + self.n_lineup_actions + 1
+
+        self.persist_params = persist_params # Basically whether to change parameters at every reset or not
+        self.parameters = parameters or ParameterHolder()
+        
 
         # self.max_moves = 1_000
 
@@ -106,7 +112,7 @@ class FreeAgencyEnv(ParallelEnv):
             "relative_team_strength" : np.array([self.rel_strength[agent]], dtype=np.float32),
             "my_team_avg_age" : np.array([self.ages[agent]]),
             "n_players_team" : np.array([np.count_nonzero(self.league.teams[agent]).astype(np.int8)]),
-            "n_players_team_relative" : np.array([self.n_players_z[agent] / 10], dtype=np.float32),
+            "n_players_team_relative" : np.array([self.n_players_z[agent]], dtype=np.float32),
             "win_pct": np.array([self.league.team_win_pct[agent]], dtype=np.float32),
             "team_salary": np.array([self.league.team_salaries[agent] / self.config.salary_cap], dtype=np.float32),
             "standing": np.array([self.team_standing[agent] / self.config.n_teams], dtype=np.float32),
@@ -154,6 +160,9 @@ class FreeAgencyEnv(ParallelEnv):
 
         observations = {agent : self.observe(agent) for agent in self.agents}
         infos = {agent: {} for agent in self.agents}
+
+        if self.persist_params == False:
+            self.parameters = draw_new_parameters(seed)
 
         # self._agent_selector = AgentSelector(self.agents)
         # self.agent_selection = self._agent_selector.next()
@@ -225,6 +234,7 @@ class FreeAgencyEnv(ParallelEnv):
         self.rel_strength = self.strength_relative_z_score()
         self.league.team_pct_played = {agent : 0.0 for agent in self.possible_agents}
         self.playing_iter_counter = 0
+        rebuild_rosters(self.league, self.config)
 
         if self._league_ready():
             # self._run_season_boundary()  # may overwrite self.terminations, keyed over possible_agents
@@ -246,6 +256,7 @@ class FreeAgencyEnv(ParallelEnv):
         self.wins, self.games_played = run_game_simulation(
         self.league,
         self.config,
+        self.parameters,
         self.g_list,
         pct_to_play=0.2,
         wins=self.wins,
@@ -260,10 +271,11 @@ class FreeAgencyEnv(ParallelEnv):
         # print("GP %:")
         # print(self.league.team_pct_played)
         update_win_records(self.league, self.wins, self.games_played)
+        self.team_standing = get_standings_simple(self.league.team_win_pct)
 
         if (pct_played == np.ones_like(pct_played)).all():
             # print("Finished the season.")
-            self.full_draft_order, self.rewards, self.team_standing = get_and_apply_rewards(self.wins, self.rewards)
+            self.full_draft_order, self.rewards, self.team_standing = get_and_apply_rewards(self.wins, self.rewards, self.parameters)
 
             # print("Here is a look at the rewards:")
             # print(self.rewards)
@@ -330,7 +342,7 @@ class FreeAgencyEnv(ParallelEnv):
         player_update(self.league)
         contract_update(self.league)
         rebuild_rosters(self.league, self.config)
-        forfeited_picks_local = run_rookie_draft(self.league, self.config, self.full_draft_order,
+        forfeited_picks_local = run_rookie_draft(self.league, self.config, self.parameters, self.full_draft_order,
                         n_to_retire=self.config.n_new_entrants_per_season)
         self.forfeited_picks += forfeited_picks_local
         rebuild_rosters(self.league, self.config)

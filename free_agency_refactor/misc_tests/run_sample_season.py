@@ -10,13 +10,18 @@ from pathlib import Path
 project_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(project_root))
 from free_agency.env_parallel import FreeAgencyEnv
-from free_agency.constants import LeagueConfig
+from free_agency.constants import LeagueConfig, RS_PHASE, LINEUP_OPTIONS, MODEL_BEST_LINEUP
+from free_agency.lineups import calc_pct_strength
+from free_agency.parameters import ParameterHolder, draw_new_parameters
 
 
 #%%
-env = FreeAgencyEnv()
+env = FreeAgencyEnv(persist_params=False)
 observations, info = env.reset()
 
+print(env.parameters)
+
+#%%
 n_free_agency = env.config.n_free_agency_actions
 print(n_free_agency)
 
@@ -70,8 +75,42 @@ for i in range(TIMES):
         # print(observations["team_0"]["win_pct"])
         # print(observations["team_0"]["win_pct_history"])
 
-        # if (env.league.team_pct_played == np.ones(30)).all():
-        #     break
+        if (env.league.phase == RS_PHASE).all():
+            # r = get_standings(env.league.team_win_pct)
+            # print(r)
+            print("Teams:")
+            print(env.league.teams)
+            print("Lineups:")
+            print(env.league.team_lineups)
+            print()
+            print("Team strength ratings (adj):")
+            print(env.league.team_adj_rating)
+            print()
+            print("% power used:")
+            print(calc_pct_strength(env.league, env.config))
+        if (np.array(list(env.league.team_pct_played.values())) == np.ones(30)).all():
+            # print(env.league.team_adj_rating)
+            print("COMPLETED SEASON")
+            break
+
+#%%
+team5 = np.array([2.30509798, 2.17732948, 1.97079436, 1.95482249, 2.30718844,
+       3.20278709, 2.32069302, 1.40183954, 1.25328827, 5.26323462])
+
+lineup_team5 = np.array([0.13083333, 0.13      , 0.12333333, 0.11666667, 0.10916667,
+       0.09916667, 0.09166667, 0.08083333, 0.07      , 0.04833333])
+
+team5.dot(lineup_team5) == lineup_team5.dot(team5)
+print(team5.dot(lineup_team5))
+
+best_lineup_rating = team5.dot(MODEL_BEST_LINEUP)
+print(best_lineup_rating) 
+
+
+# 
+
+# calc_pct_strength(env.league, env.config)
+
 
 #%%
 # env.league.team_lineups

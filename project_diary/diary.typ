@@ -796,8 +796,51 @@ And then I need to think of other mechanisms that I can implement:
 - Building on the *varied discount rate* idea, I could also use my initial training to, in essence, just collect a bunch of sample of agent exploration. I could even do this multiple times with different discount rates to represent different ways of incentives and widen the surface area of incentives I observe. Then I can apply some off-policy algorithm which I can more easily tune for my desired discount rate. 
 
 
+== September 14, 2029
 
+I have good news! I managed to get bi-modality back, and boy did I get it! In fact, it might have been too strong. Either way, I am happy though. This gives me something to work with, definitely. Let's start by inspecting the density plots.
 
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/all_densities_14_09_26.pdf", width : 75%),
+  caption : "Strong bi-modality. In fact, a little too strong."
+)
+
+Now that bi-modal shape really comes through. There are as many tanking teams as there are winning teams. It is a very strong case of bi-modality. The rate at which teams tanked also changed, actually. This is a good barplot from last time:
+
+#figure(
+  image("figs/plot_pick_share_by_step_14_09_2026.png", width : 75%),
+  caption : "Teams vary the lineup types that they pick"
+)
+
+I consider this to be some great progress! There is definitely some work to be done, not least because I am still not as close to NBA seasons as I was before adding lineups, but now I can regularly get bi-modality. I think that with some finetuning of parameters I will be able to get there.
+
+Also, just to register, here is the distance to NBA seasons:
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/within_nba_vs_simmed_density_plot_14_09_26.pdf", width : 75%),
+  caption : "Still doesn't reproduce the NBA very well..."
+)
+
+But there is plenty of progress on the way still.
+
+Now what happened so that I could get all this bi-modality? Well I did some inspections and I found out that a significant portion of the rookies went onto the open market instead of the teams that drafted them because of (a) cap rules, or (b) not enough slots on the teams. I read the NBA cap rules and actually rookie salaries are exempt from it, so I just eliminated part (a). Then I also implemented a system whereby teams cut players based on their age and ability come draft time, ensuring there is a spot for rookies should that be needed. I also increase the discount rate, $gamma$, to $gamma = 0.997$.
+
+One thing thing I need to do is increase the noise levels. Teams can sometimes get away with 100% win percentage. Then maybe also decrease $gamma$ a little, perhaps back to $0.99$ just to see the effect. I should also spend some time looking at NBA team rotations to see what realistic rotations look like and shift my presets based on that.
+
+== September 17, 2019
+
+Ok, so a lot of work was done with lineups. I downloaded the minutes given to each player in all regular season games in the NBA from the 2006-07 season up to (and including) the 2017-18 season. I found some striking things. It seems that even after rounding the minutes in order to get whole numbers, no single minutes combiantion was repeated more than twice during this entire period. I don't know if there is an error with my coding, but this is what the analysis currently yields. Kind of crazy.
+
+The point of collecting all of this was to see if there was an easily discernible modal lineup I could use as a basis. It wasn't available, so I pivoted onto the next best thing. I ranked the minutes every game: who played the most, the second most, the third, and so on. Then within these ranks I computed the percentile minutes, like what was the median number of minutes played by the player with the most minutes in a game? What was the second most. This gave me a sort of "median NBA lineup," which I then used as a basis for the rest of the lineup options. 
+
+I wanted to give my agent fine-grained control of lineups, but ensure they were still realistic, so I used this convex combiantion of minutes, with $lambda in [0, 1]$:
+$
+  lambda m_("strong") + (1 - lambda) m_("weak") 
+$
+
+where $m_("strong")$ is the version of the median lineup where the best player receives the most minutes, followed by the second player, and so on. The $m_("weak")$ version is a perfect reflection of the strongest lineup, so the best player now receives the least amount of minutes.
+
+Now, I must also justify my choice of model lineup. I used the median lineup but I could have gone for a more literal interpretation of "strongest" by having a vector like $[48, 48, 48, 48, 48, 0, 0, 0, 0, 0]$. But there are three problems. First is that this is patently unrealistic. Second, it assigns no weight to the five worst players, making them essentially useless in team construction, which we know is not the case. Third, there is no gradation of minutes in terms of ability. If the chosen $lambda$ is lower than 1, all of the 5 worst players receive equal minutes, when in reality it would be like a staircase. The sixth man receives good minutes, while the end-of-bench receives very few. Using an empirically-grounded median lineup encourages GMs to construct teams in similar fashion to NBA teams.
 
 #pagebreak()
 

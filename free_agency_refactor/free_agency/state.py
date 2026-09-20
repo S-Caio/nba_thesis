@@ -11,14 +11,18 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import stats
 
-from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, OFFERS, POTENTIAL, LINEUP_A
+from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, OFFERS, POTENTIAL, MODEL_BEST_LINEUP
 
+RATING_LOC = 1.0
+RATING_SHAPE = 0.7
+POTENTIAL_SHAPE = 0.6
 
 @dataclass
 class LeagueState:
     players: np.ndarray
     teams: dict[str, np.ndarray]
     team_lineups: dict[str, np.ndarray]
+    team_adj_rating: dict[str, float]
     team_salaries: dict[str, float]
     team_win_pct: dict[str, float]
     team_has_history: dict[str, float]
@@ -36,7 +40,8 @@ class LeagueState:
 def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> LeagueState:
     players = _generate_players(config.n_players)
     teams = {agent: np.zeros(config.players_per_team) for agent in possible_agents}
-    team_lineups = {agent: LINEUP_A for agent in possible_agents}
+    team_lineups = {agent: MODEL_BEST_LINEUP for agent in possible_agents}
+    team_adj_rating = {agent : teams[agent] @ team_lineups[agent] for agent in possible_agents}
     team_salaries = {agent: 0.0 for agent in possible_agents}
     team_win_pct = {agent: 0.5 for agent in possible_agents}
     team_has_history = {agent: 0.0 for agent in possible_agents}
@@ -50,7 +55,7 @@ def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> League
 
     phase = np.array([1, 0], dtype = np.int32)
     return LeagueState(
-        players, teams, team_lineups, team_salaries, team_win_pct, team_has_history,
+        players, teams, team_lineups, team_adj_rating, team_salaries, team_win_pct, team_has_history,
         team_win_pct_history, team_rating_history, team_pct_played,
         offer_player, offer_salary_idx, offer_length_idx, 
         phase
@@ -70,7 +75,7 @@ def record_season_history(league: LeagueState, agent: str, win_pct: float, team_
     league.team_has_history[agent] = 1.0
 
 def _generate_players(n_players: int, age_mean: float = 27, age_std: float = 4,
-                      rating_loc: float = 1.0, rating_shape: float = 0.7, potential_loc = 0.0, potential_shape = 0.6) -> np.ndarray:
+                      rating_loc: float = RATING_LOC, rating_shape: float = RATING_SHAPE, potential_loc = 0.0, potential_shape = POTENTIAL_SHAPE) -> np.ndarray:
     ratings = sorted(stats.lognorm.rvs(loc=rating_loc, s=rating_shape, size=n_players), reverse=True)
 
     potential = stats.lognorm.rvs(loc = potential_loc, s = potential_shape, size = n_players)

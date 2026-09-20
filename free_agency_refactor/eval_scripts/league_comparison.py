@@ -230,6 +230,14 @@ p_bar = (
     + labs(title = "Mean Energy Distance", subtitle="Between real sports league seasons and simulations")
 )
 
+p_bar = (
+    ggplot(observed_df_only_nba, aes(x = "League", y = "Mean Energy Distance", ymin = "lower", ymax = "upper"))
+    + geom_pointrange(color = "forestgreen", size = 1)
+    + theme_bw(base_size = 18)
+    + theme(figure_size=(12, 8))
+    + labs(title = "Mean Energy Distance", subtitle="Between real sports league seasons and simulations")
+)
+
 p_bar.show()
 
 observed_df_only_nba.set_index("League", inplace = True)

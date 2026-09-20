@@ -12,8 +12,9 @@ import numpy as np
 from scipy import stats
 
 from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, POTENTIAL
-from .state import LeagueState, _generate_players
+from .state import LeagueState, _generate_players, RATING_LOC, RATING_SHAPE, POTENTIAL_SHAPE
 from .rosters import get_team_counts
+from .parameters import ParameterHolder
 
 # Plug in your real implementations here:
 from .utils import evolve_func, evolve_v2, evolve_v4, age_curve, retirement_risk
@@ -36,23 +37,18 @@ def player_update(state: LeagueState) -> None:
     state.players[:, RATING] = np.clip(state.players[:, RATING], 0.1, np.inf)
 
 
-def new_entrants(n_new_players: int, age_mean: float = 21, age_std: float = 1,
-                rating_mean = 0.95, rating_shape = 0.75) -> np.ndarray:
+def new_entrants(n_new_players: int,
+                rating_loc_multiplier:float, rating_shape_multiplier:float, potential_shape_multiplier:float,
+                age_mean: float = 21, age_std: float = 1) -> np.ndarray:
 
     entrants = _generate_players(
         n_players = n_new_players,
+        rating_loc = rating_loc_multiplier * RATING_LOC,
+        rating_shape = rating_shape_multiplier * RATING_SHAPE,
+        potential_shape = potential_shape_multiplier * POTENTIAL_SHAPE,
         age_mean = age_mean,
         age_std=age_std,
-        rating_loc=rating_mean,
-        rating_shape = rating_shape
     )
-    # ratings = stats.lognorm.rvs(loc=0, s=rating_shape, size=n_new_players)
-    # teams = np.zeros(n_new_players)
-    # ages = np.clip(np.round(np.random.normal(age_mean, age_std, size=n_new_players)), 19, 40)
-    # contract_lens = np.zeros(n_new_players)
-    # salaries = np.zeros(n_new_players)
-
-    # entrants = np.vstack([ratings, teams, ages, contract_lens, salaries]).T
     return entrants[np.argsort(-entrants[:, POTENTIAL])]
 
 
@@ -62,7 +58,7 @@ def pick_retirees(state: LeagueState, n_to_retire: int = 60) -> np.ndarray:
     return np.random.choice(len(state.players), size=n_to_retire, p=probs, replace=False)
 
 
-def churn_player_pool(state: LeagueState, n_to_retire: int = 60) -> np.ndarray:
+def churn_player_pool(state: LeagueState, parameters: ParameterHolder, n_to_retire: int = 60) -> np.ndarray:
     """
     Retire a weighted-random batch of players (older players more likely)
     and replace them in-place with freshly generated rookies.
@@ -78,7 +74,10 @@ def churn_player_pool(state: LeagueState, n_to_retire: int = 60) -> np.ndarray:
     and replacement happen as one vectorized write.
     """
     retire_idx = pick_retirees(state, n_to_retire=n_to_retire)
-    entrants = new_entrants(n_new_players=n_to_retire)
+    entrants = new_entrants(n_new_players=n_to_retire,
+                            rating_loc_multiplier=parameters.loc_multiplier_rookies,
+                            rating_shape_multiplier=parameters.scale_multiplier_rookies,
+                            potential_shape_multiplier = parameters.potential_scale_multiplier_rookies)
     state.players[retire_idx] = entrants
     return retire_idx
 
@@ -185,10 +184,10 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
     return forfeited_picks
 
 
-def run_rookie_draft(state: LeagueState, config: LeagueConfig, full_draft_order: list[str],
+def run_rookie_draft(state: LeagueState, config: LeagueConfig, parameters : ParameterHolder, full_draft_order: list[str],
                     n_to_retire: int = 60) -> None:
     """Thin orchestrator, kept for backward compatibility with env.py's
     existing call site -- same signature and behavior as before."""
-    rookie_idx = churn_player_pool(state, n_to_retire=n_to_retire)
+    rookie_idx = churn_player_pool(state, parameters, n_to_retire=n_to_retire)
     fortfeited_picks = assign_rookie_draft(state, config, full_draft_order, rookie_idx)
     return fortfeited_picks
