@@ -31,7 +31,7 @@ from plotnine import (
 )
 
 DATA = "generated_data/lineup_data.csv"
-DESTINATION = "generated_plots/"
+DESTINATION = "eval_scripts/generated_plots/"
 today = datetime.datetime.today().strftime("%d_%m_%y")
 os.makedirs(DESTINATION, exist_ok=True)
 

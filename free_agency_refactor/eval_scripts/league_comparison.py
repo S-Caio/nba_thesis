@@ -1,7 +1,7 @@
 #%%
 import pandas as pd
 import numpy as np
-from scipy.stats import energy_distance
+from scipy.stats import energy_distance, wasserstein_distance
 from which_dist_func_utils import shape_distance, clean_real_data
 from plotnine import *
 import datetime
@@ -109,7 +109,7 @@ p_density = (
     + geom_density(alpha = 0.5)
     + theme_bw(base_size=18)
     + theme(figure_size=(12, 8))
-    + labs(title = "Mean Energy distance of the win \% distribution between real-life leagues and simulations",
+    + labs(title = "Mean Energy distance of the win % distribution between real-life leagues and simulations",
            subtitle = "Bootstrapped intervals")
 )
 
@@ -232,7 +232,7 @@ p_bar = (
 
 p_bar = (
     ggplot(observed_df_only_nba, aes(x = "League", y = "Mean Energy Distance", ymin = "lower", ymax = "upper"))
-    + geom_pointrange(color = "forestgreen", size = 1)
+    + geom_pointrange(size = 1)
     + theme_bw(base_size = 18)
     + theme(figure_size=(12, 8))
     + labs(title = "Mean Energy Distance", subtitle="Between real sports league seasons and simulations")

@@ -16,8 +16,8 @@ echo " Time:            $(date)"
 # Create logs directory if it doesn't exist
 mkdir -p "$LOG_DIR"
 
-# python -u "eval_scripts/gather_data.py"
-# echo "Finished gather_data.py"
+python -u "eval_scripts/gather_data.py"
+echo "Finished gather_data.py"
 
 python -u "eval_scripts/gather_lineups.py"
 echo "Finished gathering lineup data"

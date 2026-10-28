@@ -16,12 +16,11 @@ from free_agency.parameters import ParameterHolder, draw_new_parameters
 
 
 #%%
-env = FreeAgencyEnv(persist_params=False)
+env = FreeAgencyEnv(persist_params=True)
 observations, info = env.reset()
 
 print(env.parameters)
 
-#%%
 n_free_agency = env.config.n_free_agency_actions
 print(n_free_agency)
 
@@ -75,23 +74,26 @@ for i in range(TIMES):
         # print(observations["team_0"]["win_pct"])
         # print(observations["team_0"]["win_pct_history"])
 
-        if (env.league.phase == RS_PHASE).all():
-            # r = get_standings(env.league.team_win_pct)
-            # print(r)
-            print("Teams:")
-            print(env.league.teams)
-            print("Lineups:")
-            print(env.league.team_lineups)
-            print()
-            print("Team strength ratings (adj):")
-            print(env.league.team_adj_rating)
-            print()
-            print("% power used:")
-            print(calc_pct_strength(env.league, env.config))
+        # if (env.league.phase == RS_PHASE).all():
+        #     # r = get_standings(env.league.team_win_pct)
+        #     # print(r)
+        #     print("Teams:")
+        #     print(env.league.teams)
+        #     print("Lineups:")
+        #     print(env.league.team_lineups)
+        #     print()
+        #     print("Team strength ratings (adj):")
+        #     print(env.league.team_adj_rating)
+        #     print()
+        #     print("% power used:")
+        #     print(calc_pct_strength(env.league, env.config))
         if (np.array(list(env.league.team_pct_played.values())) == np.ones(30)).all():
             # print(env.league.team_adj_rating)
+            print(env.team_standing)
+            print(f"Rewards:")
+            print(env.rewards)
             print("COMPLETED SEASON")
-            break
+            # break
 
 #%%
 team5 = np.array([2.30509798, 2.17732948, 1.97079436, 1.95482249, 2.30718844,

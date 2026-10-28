@@ -6,6 +6,138 @@ from plotnine import *
 #%%
 
 
+import numpy as np
+
+def wasserstein2_with_correlation(u_values, v_values):
+    """
+    Compute empirical 1D W2 and its location, scale, and
+    quantile-correlation (shape-related) decomposition.
+
+    Returns W2, W2_squared, component contributions, and rho.
+    Samples may have different lengths.
+    """
+    u = np.sort(np.asarray(u_values, dtype=float).ravel())
+    v = np.sort(np.asarray(v_values, dtype=float).ravel())
+
+    if len(u) == 0 or len(v) == 0:
+        raise ValueError("Both samples must be nonempty.")
+    if not np.all(np.isfinite(u)) or not np.all(np.isfinite(v)):
+        raise ValueError("Samples must contain only finite values.")
+
+    n, m = len(u), len(v)
+
+    breaks = np.unique(np.concatenate([
+        np.arange(1, n + 1, dtype=float) / n,
+        np.arange(1, m + 1, dtype=float) / m,
+    ]))
+
+    widths = np.diff(np.concatenate([[0.0], breaks]))
+    mids = breaks - widths / 2
+
+    iu = np.minimum((mids * n).astype(int), n - 1)
+    iv = np.minimum((mids * m).astype(int), m - 1)
+
+    qu, qv = u[iu], v[iv]
+
+    # Quantile-integral means and standard deviations
+    mu_u = np.sum(widths * qu)
+    mu_v = np.sum(widths * qv)
+
+    sigma_u = np.sqrt(np.sum(widths * (qu - mu_u)**2))
+    sigma_v = np.sqrt(np.sum(widths * (qv - mu_v)**2))
+
+    # Covariance under the quantile (optimal 1D) coupling
+    cov = np.sum(widths * (qu - mu_u) * (qv - mu_v))
+
+    if sigma_u > 0 and sigma_v > 0:
+        rho = np.clip(cov / (sigma_u * sigma_v), -1.0, 1.0)
+    else:
+        rho = None  # Correlation is undefined for a constant sample
+
+    # Decomposition of squared Wasserstein-2
+    location = (mu_u - mu_v)**2
+    scale = (sigma_u - sigma_v)**2
+    shape = max(0.0, 2.0 * (sigma_u * sigma_v - cov))
+
+    w2_squared = location + scale + shape
+
+    # Direct integral as a numerical cross-check
+    w2_squared_direct = np.sum(widths * (qu - qv)**2)
+
+    return w2_squared
+
+def wass_shape(u_values, v_values):
+    """
+    Compute empirical 1D W2 and its location, scale, and
+    quantile-correlation (shape-related) decomposition.
+
+    Returns W2, W2_squared, component contributions, and rho.
+    Samples may have different lengths.
+    """
+    u = np.sort(np.asarray(u_values, dtype=float).ravel())
+    v = np.sort(np.asarray(v_values, dtype=float).ravel())
+
+    if len(u) == 0 or len(v) == 0:
+        raise ValueError("Both samples must be nonempty.")
+    if not np.all(np.isfinite(u)) or not np.all(np.isfinite(v)):
+        raise ValueError("Samples must contain only finite values.")
+
+    n, m = len(u), len(v)
+
+    breaks = np.unique(np.concatenate([
+        np.arange(1, n + 1, dtype=float) / n,
+        np.arange(1, m + 1, dtype=float) / m,
+    ]))
+
+    widths = np.diff(np.concatenate([[0.0], breaks]))
+    mids = breaks - widths / 2
+
+    iu = np.minimum((mids * n).astype(int), n - 1)
+    iv = np.minimum((mids * m).astype(int), m - 1)
+
+    qu, qv = u[iu], v[iv]
+
+    # Quantile-integral means and standard deviations
+    mu_u = np.sum(widths * qu)
+    mu_v = np.sum(widths * qv)
+
+    sigma_u = np.sqrt(np.sum(widths * (qu - mu_u)**2))
+    sigma_v = np.sqrt(np.sum(widths * (qv - mu_v)**2))
+
+    # Covariance under the quantile (optimal 1D) coupling
+    cov = np.sum(widths * (qu - mu_u) * (qv - mu_v))
+
+    if sigma_u > 0 and sigma_v > 0:
+        rho = np.clip(cov / (sigma_u * sigma_v), -1.0, 1.0)
+    else:
+        rho = None  # Correlation is undefined for a constant sample
+
+    # Decomposition of squared Wasserstein-2
+    location = (mu_u - mu_v)**2
+    scale = (sigma_u - sigma_v)**2
+    shape = max(0.0, 2.0 * (sigma_u * sigma_v - cov))
+
+    return shape
+
+def wasserstein2_distance(u_values, v_values):
+    """Exact 1D W2 between two empirical distributions (equal weights per sample)."""
+    u = np.sort(np.asarray(u_values, dtype=float))
+    v = np.sort(np.asarray(v_values, dtype=float))
+    n, m = len(u), len(v)
+
+    # all CDF breakpoints in (0, 1]
+    breaks = np.unique(np.concatenate([np.arange(1, n + 1) / n,
+                                       np.arange(1, m + 1) / m]))
+    widths = np.diff(np.concatenate([[0.0], breaks]))
+
+    # quantile value on each interval (right-closed): index = ceil(p*n) - 1
+    # use interval midpoints to avoid floating-point edge issues
+    mids = breaks - widths / 2
+    iu = np.minimum((mids * n).astype(int), n - 1)
+    iv = np.minimum((mids * m).astype(int), m - 1)
+
+    return np.float64(np.sqrt(np.sum(widths * (u[iu] - v[iv]) ** 2)))
+
 def clean_real_data(df):
     df = df[["Team", "Season", "WinPCT"]].copy()
     df["episode"] = pd.NA

@@ -16,7 +16,7 @@ import pprint
 
 from .constants import LeagueConfig, N_PLAYER_COLS, HISTORY_WINDOW, CAP_HORIZON, TEAM, AGE, POTENTIAL, LINEUP_OPTIONS, RS_PHASE, FREE_AGENCY_PHASE
 from .state import LeagueState, new_league_state, record_season_history, agent_to_team_id, initial_endowment
-from .contracts import submit_offer, resolve_offers, contract_update, make_action_mask, compute_cap_projection, make_free_agent_market_and_mapping, FREE_AGENT_MARKER, occlude_column
+from .contracts import submit_offer, resolve_offers, contract_update, make_action_mask, compute_cap_projection, make_free_agent_market_and_mapping, FREE_AGENT_MARKER, occlude_column, update_bird_at_the_end_of_free_agency
 from .rosters import rebuild_rosters, print_team_rosters
 from .player_lifecycle import player_update, run_rookie_draft
 from .season_sim import generate_exact_nba_schedule
@@ -238,6 +238,7 @@ class FreeAgencyEnv(ParallelEnv):
 
         if self._league_ready():
             # self._run_season_boundary()  # may overwrite self.terminations, keyed over possible_agents
+            update_bird_at_the_end_of_free_agency(self.league) # Bird players that weren't resigned are relinquished
             self.league.phase = RS_PHASE
             # print(f"The percentage of games played by each team is {self.league.team_pct_played}")
 
@@ -275,7 +276,7 @@ class FreeAgencyEnv(ParallelEnv):
 
         if (pct_played == np.ones_like(pct_played)).all():
             # print("Finished the season.")
-            self.full_draft_order, self.rewards, self.team_standing = get_and_apply_rewards(self.wins, self.rewards, self.parameters)
+            self.full_draft_order, self.rewards, self.team_standing = get_and_apply_rewards(self.wins, self.rewards, self.parameters, self.league, self.config)
 
             # print("Here is a look at the rewards:")
             # print(self.rewards)

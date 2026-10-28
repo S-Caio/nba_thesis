@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import stats
 
-from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, OFFERS, POTENTIAL, MODEL_BEST_LINEUP
+from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, OFFERS, POTENTIAL, BIRD_TEAM, MODEL_BEST_LINEUP
 
 RATING_LOC = 1.0
 RATING_SHAPE = 0.7
@@ -93,6 +93,7 @@ def _generate_players(n_players: int, age_mean: float = 27, age_std: float = 4,
         zero_array, # Salaries
         zero_array, # Offers
         potential,
+        zero_array # Bird team
         ]).T
 
 def agent_to_team_id(agent: str, adjustment: bool = True) -> int:

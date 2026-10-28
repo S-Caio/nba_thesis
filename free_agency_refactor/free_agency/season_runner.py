@@ -24,7 +24,7 @@ import numpy as np
 from .constants import LeagueConfig
 from .state import LeagueState
 from .season_sim import play_season, draft_lottery, seed_position
-from .utils import reward_func  # your existing reward-shaping function
+from .utils import reward_func, luxury_tax  # your existing reward-shaping function
 from .parameters import ParameterHolder
 
 PLAYOFF_CUTOFF = 16  # positions 1-16 make the playoffs; matches the original
@@ -85,7 +85,7 @@ def get_standings_simple(win_pct_dict):
 
 # --- 3. Standings / rewards / draft order (pure, testable) ---------------
 
-def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolder) -> tuple[list[StandingEntry], dict[str, int]]:
+def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolder, state: LeagueState, config: LeagueConfig) -> tuple[list[StandingEntry], dict[str, int]]:
     """
     Pure function: given each team's win total and a lottery result
     (seed -> pick number), returns the full ranked standings with rewards
@@ -100,10 +100,14 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
     for position, (team_idx, total_wins) in enumerate(ranked_teams, start=1):
         agent_name = f"team_{team_idx}"
         made_playoffs = position <= PLAYOFF_CUTOFF
+        salary = state.team_salaries[agent_name]
+        # print(f"TEAM SALARY for team {agent_name} and idx{team_idx} IS {salary}")
+        
 
-        reward_val = reward_func(position)
+        reward_val = reward_func(position, made_playoffs, parameters.playoff_bonus)
+        tax_val = luxury_tax(salary, config.luxury_tax_threshold, parameters)
         if made_playoffs:
-            reward_val += parameters.playoff_bonus
+            # reward_val += parameters.playoff_bonus # Already handled in reward_func
             draft_position = 31 - position
         else:
             draft_seed = seed_position(position)
@@ -114,7 +118,7 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
             agent_name=agent_name,
             position=position,
             wins=int(total_wins),
-            reward=reward_val,
+            reward= reward_val - tax_val,
             draft_position=draft_position,
             made_playoffs=made_playoffs,
         )
@@ -195,8 +199,8 @@ def simulate_and_reward_season_parallel(state: LeagueState, config: LeagueConfig
     return full_draft_order, rewards, standings_dict
 
 
-def get_and_apply_rewards(wins, rewards, parameters):
+def get_and_apply_rewards(wins, rewards, parameters, state: LeagueState, config: LeagueConfig):
     _, order_dict = draft_lottery()
-    standings, standings_dict = build_standings(wins, order_dict, parameters)
+    standings, standings_dict = build_standings(wins, order_dict, parameters, state=state, config=config)
     full_draft_order, rewards = apply_standings_parallel(standings, rewards)
     return full_draft_order, rewards, standings_dict

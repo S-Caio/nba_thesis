@@ -842,7 +842,69 @@ where $m_("strong")$ is the version of the median lineup where the best player r
 
 Now, I must also justify my choice of model lineup. I used the median lineup but I could have gone for a more literal interpretation of "strongest" by having a vector like $[48, 48, 48, 48, 48, 0, 0, 0, 0, 0]$. But there are three problems. First is that this is patently unrealistic. Second, it assigns no weight to the five worst players, making them essentially useless in team construction, which we know is not the case. Third, there is no gradation of minutes in terms of ability. If the chosen $lambda$ is lower than 1, all of the 5 worst players receive equal minutes, when in reality it would be like a staircase. The sixth man receives good minutes, while the end-of-bench receives very few. Using an empirically-grounded median lineup encourages GMs to construct teams in similar fashion to NBA teams.
 
+== September 26, 2026
+
+I now added some new realistic features into the NBA. First, Bird rights now allow NBA teams to re-sign players and go above the cap to do so. It is a bit simplified from the real NBA version because I don't have cap holds (which restrict free agent signings outisde of the team like in NBA 2K) and I don't make a distinction between early-Bird, Bird, or non-Bird contracts. It doesn't matter if your original contract was 1 year, 2 years, or 3. Teams get Bird rights all the same. I think it isn't too much of an abstraction, at least for now.
+
+Second, I added a form of luxury tax. While I don't directly deal with money in my simulation, I made a tax that gets subtracted from agents' rewards if they go above the cap. It works in the following manner:
+$
+cal(L) = beta (max(0, S - T)) ^ delta
+$
+
+Where $cal(L)$ is the loss of reward, $S$ is the team's salary, and $T$ is the luxury tax threshold. $beta$ and $delta$ are tunable parameters. To make this even more complicated, I could make two sets of parameters: one for a single luxury tax year, and another for tax repeaters.
+
+Oh and also, my reward function also includes a playoff bonus parameter now. So the amended version now looks like this:
+
+$
+cal(R) = underbrace(exp(-kappa ("position" - 1)), "Original reward function") + underbrace(phi, "Playoff bonus")
+$
+
+So now for the final reward calculation the expression is simply $cal(R) - cal(L)$.
+
+I re-trained the model with guesstimated parameters and I found some encouraging signs.
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/all_densities_26_09_26.pdf", width : 75%)
+)
+
+To me the seasons are starting to look quite realistic! And it is also closer to the real NBA by energy distance, it seems:
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/within_nba_vs_simmed_density_plot_26_09_26.pdf", width : 75%)
+)
+
+So this is encouraging! And now I will move onto the calibration portion. The first thing I will do is to create some fake data with some random parameters. Then I will run my model and see if I get the true parameters out.
+
+
+== October 28, 2027
+
+It has been quite a while since I last wrote here. I have not made the simulation exercise yet, though I will get to it eventually. My efforts have instead been focused on thinking about identifiability and conceptualising momements. I found that a lot of the parameters I had written down are actually unnecessary. I can estimate a lot of the important dynamics through reduced-form methdods. The more intractable parts relate to the utility function that my agents are trying to maximise. So I think it will be a useful exercise to write down exactly which parameters I will be looking at and recording which moments could identify them.
+
+Let's look the utility function $U$, which can be decomposed into a reward and a cost component. The reward for agent $i$, $R_i(x)$ looks like this:
+
+$
+  R_i (x_i) = exp(-kappa (x_i - 1))
+  + chi bold(1)[x_i <= 16],
+$
+
+Where $x_i$ is the agent's final position in the season standings. Here, $kappa$ encodes the benefit of climbing one position in the rankings. $chi$ is an indicator variable that serves as a bonus for making the playoffs.
+
+$chi$ could be identified through moments that show how much teams at the margin of playoff qualification try to make it into the playoffs. Options include:
+
+- Correlation between some impact metric and playing time late in the season for teams at different points in the standings. Basically $ EE["effort" | "position"]$.
+  - The thought here is that teams at either the top or bottom ends of the standings can ease off on playing, as they either want to arrive rested for the playoffs (top teams) or tank as much as possible (bottom teams)
+  - * Strengths*
+    - Simple to calculate
+    - Easy to interpret
+  - *Difficulties*
+    - In my simulation there is no injury risk, so teams are encouraged to play at full strength all the time (unless they are tanking). This might make it hard to match the moment.
+    - In my simulation player ratings are constant throughout the season, changing only during the offseason. In the NBA a player's RAPM at the beginning and at the end of a season can be different, so I would have to decide which correlation to pick here --- between beginning of season RAPM (closer to how my model would calculate it) or at a specific moment in the season (better signal of RAPM in the NBA, but not as faithful to my model)
+  
+- The method detailed in the paper "On the Incentive Structure of Tournaments: Evidence from the National Basketball Association’s Draft Lottery"
+
+
 #pagebreak()
+
 
 
 = To-Do (short-term)
@@ -883,5 +945,5 @@ Now, I must also justify my choice of model lineup. I used the median lineup but
 - Network currently is primed to learn simply the ordering of players --- as in player with id 1 is great, player with id 300 is terrible. Perhaps a Deep Sets/Attention approach might be better. 
 - Parameters are largely guesstimated.
 - The game simulation is too simplistic.
-- Better players should contribute more than end-of-bench players.
-- Retirement should take into account player ability.
+- No cap holds weakens realism.
+- Luxury tax rate doesn't change for repeater tax teams.

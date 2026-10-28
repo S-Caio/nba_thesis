@@ -26,8 +26,14 @@ def evolve_v4(rating, age, potential, kappa=0.35, sigma=0.14, df=4):
 def age_curve(age):
     if age < 27:
         return 2.0 * np.exp(-0.03 * (27 - age))
-    return 2.0 * np.exp(-0.025 * (age - 27))
+    return 2.0 * np.exp(-0.03 * (age - 27))
 
 
-def reward_func(position, k = 0.15):
-    return np.exp(-k * (position- 1))
+def reward_func(position, made_playoffs, playoff_bonus, k = 0.15):
+    position_reward = np.exp(-k * (position- 1))
+    playoff_reward = playoff_bonus if made_playoffs else 0.0
+    return position_reward + playoff_reward 
+
+def luxury_tax(salary, luxury_tax_threshold, parameters):
+    # Need to add repeater tax levels
+    return parameters.tax_multiplier * (np.maximum(0, salary - luxury_tax_threshold)) ** parameters.tax_exponent
