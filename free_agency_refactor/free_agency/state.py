@@ -10,12 +10,65 @@ guessing which of five parallel self.* dicts a given method touches.
 from dataclasses import dataclass
 import numpy as np
 from scipy import stats
+import pickle
+import sys
 
-from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, OFFERS, POTENTIAL, BIRD_TEAM, MODEL_BEST_LINEUP
+from .constants import (LeagueConfig, 
+                        RATING, TEAM, AGE, CONTRACT_LEN,
+                        SALARY, OFFERS, POTENTIAL, 
+                        IS_ROOKIE, DRAFT_PICK_NUMBER, 
+                        BIRD_TEAM, MODEL_BEST_LINEUP)
 
-RATING_LOC = 1.0
-RATING_SHAPE = 0.7
+from .useful_objects.age_distribution import AgeDistribution
+from .useful_objects.pmf_sampling import load_pmf, sample_pmf
+from .useful_objects.player_models import RFSampler
+#%%
+### Loading samplers
+# Paths
+SAMPLER_PATH = "../../initial_code/samplers"
+
+VET_AGE_PATH = f"{SAMPLER_PATH}/primitives/vet_age_distribution.json"
+ROOKIE_AGE_PATH = f"{SAMPLER_PATH}/primitives/rookie_age_distribution.json"
+
+VET_RATING_PATH = f"{SAMPLER_PATH}/primitives/wowy_rapm_kde_vets.pkl"
+RATINGS_ROOKIES_PATH = f"{SAMPLER_PATH}/primitives/wowy_rapm_kde_rookies.pkl"
+
+DRAFT_NUM_SAMP = f"{SAMPLER_PATH}/draft_number_dist.json"
+ORIGINAL_CONTRACT_LENGTH_PATH = f"{SAMPLER_PATH}/year_of_contract_collapse_dist.json"
+
+# Age
+age_all_samp = AgeDistribution.load(VET_AGE_PATH)
+age_rookies_samp = AgeDistribution.load(ROOKIE_AGE_PATH)
+
+# Ratings
+with open(VET_RATING_PATH, "rb") as f:
+    ratings_samp_all = pickle.load(f)
+
+with open(RATINGS_ROOKIES_PATH, "rb") as f:
+    ratings_samp_rookies = pickle.load(f)
+
+def sample_from_kde(kde_obj, n_samp):
+    return kde_obj.resample(n_samp).ravel()
+
+# DRAFT NUMBER
+draft_num_obj = load_pmf(DRAFT_NUM_SAMP)
+
+# ORIGINAL CONTRACT LENGTH
+orig_contr_obj = load_pmf(ORIGINAL_CONTRACT_LENGTH_PATH)
+
+# 
+contract_sampler = RFSampler(f"{SAMPLER_PATH}/rf_contract_yrs_remaining",
+                             f"{SAMPLER_PATH}/preprocessing_collapse_years.json")
+salary_sampler = RFSampler(f"{SAMPLER_PATH}/rf_salary_category",
+                           f"{SAMPLER_PATH}/preprocessing_salary_category.json")
+SIM_SEASON = 2017
+
+# To-be-deleted soon (still needed in some parts of the system)
+RATING_LOC = 0.5
+RATING_SHAPE = 1
 POTENTIAL_SHAPE = 0.6
+
+#%%
 
 @dataclass
 class LeagueState:
@@ -38,7 +91,12 @@ class LeagueState:
 
 
 def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> LeagueState:
-    players = _generate_players(config.n_players)
+    vet_players = _generate_players(config.n_players - 60, type = "vet")
+    rookie_players = _generate_players(60, type = "rookies", impute_draft_num_rookies=True)
+
+    players = np.concat([vet_players, rookie_players])
+    players = players[players[:, RATING].argsort()][::-1] # Sort by rating
+
     teams = {agent: np.zeros(config.players_per_team) for agent in possible_agents}
     team_lineups = {agent: MODEL_BEST_LINEUP for agent in possible_agents}
     team_adj_rating = {agent : teams[agent] @ team_lineups[agent] for agent in possible_agents}
@@ -74,25 +132,39 @@ def record_season_history(league: LeagueState, agent: str, win_pct: float, team_
 
     league.team_has_history[agent] = 1.0
 
-def _generate_players(n_players: int, age_mean: float = 27, age_std: float = 4,
-                      rating_loc: float = RATING_LOC, rating_shape: float = RATING_SHAPE, potential_loc = 0.0, potential_shape = POTENTIAL_SHAPE) -> np.ndarray:
-    ratings = sorted(stats.lognorm.rvs(loc=rating_loc, s=rating_shape, size=n_players), reverse=True)
-
-    potential = stats.lognorm.rvs(loc = potential_loc, s = potential_shape, size = n_players)
+def _generate_players(n_players: int,
+                      type = "vet", impute_draft_num_rookies = False) -> np.ndarray:
+    # ratings = sorted(stats.lognorm.rvs(loc=rating_loc, s=rating_shape, size=n_players), reverse=True)
+    # potential = stats.lognorm.rvs(loc = potential_loc, s = potential_shape, size = n_players)
     zero_array = np.zeros(n_players) # Used for teams, contract_lens, salaries, and offers
     # teams = np.zeros(n_players)
-    ages = np.clip(np.round(np.random.normal(age_mean, age_std, size=n_players)), 19, 40)
+    # ages = np.clip(np.round(np.random.normal(age_mean, age_std, size=n_players)), 19, 40)
+    if (type == "vet") | (type == "vets"):
+        ratings = sorted(sample_from_kde(ratings_samp_all, n_players), reverse=True)
+        ages = age_all_samp.sample(n_players)
+        draft_pick_number = sample_pmf(draft_num_obj, n_players)
+        is_rookie = np.zeros_like(ratings)
+    elif (type == "rookie") | (type == "rookies"):
+        ratings = sorted(sample_from_kde(ratings_samp_rookies, n_players), reverse=True)
+        ages = age_rookies_samp.sample(n_players)
+        if impute_draft_num_rookies:
+            draft_pick_number = np.random.choice(np.arange(1, 62), size = n_players, replace = False) # Maybe replace by model that gets AGE and RAPM to deduce draft_num
+        else:
+            draft_pick_number = np.zeros_like(zero_array)
+        is_rookie = np.ones_like(ratings)
+    else:
+        raise Exception("DID NOT SELECT THE CORRECT TYPE FOR SAMPLING. USE EITHER 'vets' or 'rookies'")
     # contract_lens = np.zeros(n_players)
     # salaries = np.zeros(n_players)
-
     return np.vstack([
         ratings, 
+        ages,
+        draft_pick_number,
+        is_rookie,
         zero_array, # Teams 
-        ages, 
         zero_array, # Contract lens
         zero_array, # Salaries
         zero_array, # Offers
-        potential,
         zero_array # Bird team
         ]).T
 
@@ -140,36 +212,34 @@ def initial_endowment(state, config):
     # Assigning players to teams
     state.players[players_to_assign, TEAM] = team_ids
 
-    p = [0.325, 0.325, 0.3, 0.05, 0.0] if len(config.contract_lengths) == 5 else [0.325, 0.325, 0.3, 0.05]
-    # Assigning contract lengths to players (bias towards shorter contracts)
-    c_lengths = np.random.choice(config.contract_lengths,
-                    size = n_picked_players,
-                    replace = True,
-                    p = p
-    )
+    # --- Contract length + salary from the fitted forests ---
+    rating = picked_players[:, RATING]
+    is_rookie = picked_players[:, IS_ROOKIE]
+
+    # Year of the contract each player is currently in (rookies are in year 1)
+    year_of_contract = sample_pmf(orig_contr_obj, n_picked_players)
+    year_of_contract = np.where(is_rookie == 1, 1, year_of_contract)
+
+    common = dict(rating=rating,
+                  age=picked_players[:, AGE],
+                  draft_number=picked_players[:, DRAFT_PICK_NUMBER],
+                  is_rookie=is_rookie,
+                  year_of_contract=year_of_contract,
+                  season=SIM_SEASON)
+
+    c_lengths = contract_sampler.sample(**common)
+    c_lengths = np.clip(c_lengths, min(config.contract_lengths), max(config.contract_lengths))
     state.players[players_to_assign, CONTRACT_LEN] = c_lengths
 
-    # Assigning salaries to players (proportional to rating)
-    rating = picked_players[:, RATING]
-    min_rating = np.min(rating)
-    max_rating = np.max(rating)
-    rating_percentile = (rating - min_rating) / (max_rating - min_rating)
-    expected_salary = rating_percentile * (len(config.salary_ranges) - 1)
-
-
-    salary_idx = np.arange(len(config.salary_ranges))
-    sigma = 1
-    weights = np.exp(-0.5 * ((salary_idx[None, :] - expected_salary[:, None]) / sigma) ** 2)
-    weights /= weights.sum(axis=1, keepdims=True)
-
-    # print("weights")
-    # print(weights)
-
-    salaries = np.array([
-        np.random.choice(config.salary_ranges, p=w)
-        for w in weights
-    ])
+    # Salary is conditioned on the contract length we just drew
+    salary_sim = salary_sampler.sample(collapse_years=c_lengths, **common)
+    ranges = np.asarray(config.salary_ranges, dtype=float)
+    salaries = ranges[np.abs(ranges[None, :] - salary_sim[:, None]).argmin(axis=1)]  # snap to the sim's grid
     state.players[players_to_assign, SALARY] = salaries
 
-
-
+    import pandas as pd
+    print(np.bincount(c_lengths))
+    print()
+    print(pd.crosstab(pd.cut(rating, 5), c_lengths))
+    print()
+    print(pd.crosstab(pd.cut(rating, 5), salaries))

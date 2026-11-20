@@ -39,7 +39,10 @@ def play_season(
     pct_to_play=1/5,
     wins=None,
     games_played=None,
+    rng = None
 ):
+    rng = np.random.default_rng() if rng is None else rng
+
     wins = np.zeros(len(team_ratings)) if wins is None else wins
     games_played = np.zeros(len(team_ratings)) if games_played is None else games_played
 
@@ -57,12 +60,17 @@ def play_season(
 
     for team_a, team_b in games_to_play:
         diff = team_ratings[team_a] - team_ratings[team_b]
-        noise = np.random.logistic(loc=0.0, scale=noise_scale)
+        # noise = np.random.logistic(loc=0.0, scale=noise_scale)
 
-        if diff + noise > 0:
+        prob_a_wins = 1 / (1 + np.exp(-diff))
+
+        pick_winner = rng.choice(2, size = 1, p = [prob_a_wins, 1 - prob_a_wins])
+        if pick_winner == 0:
             wins[team_a] += 1
-        else:
+        elif pick_winner == 1:
             wins[team_b] += 1
+        else:
+            raise Exception(f"SOMETHING WENT WRONG WITH GAME SIMULATION! BAD VALUE PICKED: {pick_winner}")
 
         games_played[team_a] += 1
         games_played[team_b] += 1

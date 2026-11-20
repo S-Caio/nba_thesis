@@ -13,13 +13,15 @@ import numpy as np
 # self.players is an (n_players, 5) array. These names replace magic
 # indices like `players[:, 1]` with `players[:, TEAM]`.
 RATING = 0
-TEAM = 1
-AGE = 2
-CONTRACT_LEN = 3
-SALARY = 4
-OFFERS = 5
-POTENTIAL = 6
-BIRD_TEAM = 7
+AGE = 1
+DRAFT_PICK_NUMBER = 2
+IS_ROOKIE = 3
+TEAM = 4
+CONTRACT_LEN = 5
+SALARY = 6
+OFFERS = 7
+POTENTIAL = 10000
+BIRD_TEAM = 8
 
 
 N_PLAYER_COLS = 8
@@ -78,7 +80,7 @@ class LeagueConfig:
     # Signing action space
     salary_ranges: np.ndarray = field(default_factory=lambda: np.array([1, 5, 10, 15, 20, 25, 30, 35]))
     # salary_ranges: np.ndarray = field(default_factory=lambda: np.arange(0, 35, 5))
-    contract_lengths: np.ndarray = field(default_factory=lambda: np.arange(1, 5))
+    contract_lengths: np.ndarray = field(default_factory=lambda: np.arange(1, 6))
 
     # Rookie draft
     rookie_contract_len: int = 4
