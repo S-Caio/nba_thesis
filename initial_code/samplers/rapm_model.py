@@ -1,6 +1,9 @@
 import numpy as np
 import pandas as pd
 import statsmodels.formula.api as smf
+from statsmodels.regression.linear_model import OLSResults
+from pathlib import Path
+
 
 
 class NextSeasonRAPMModel:
@@ -42,3 +45,17 @@ class NextSeasonRAPMModel:
         rng = np.random.default_rng(random_state)
         mu = self.predict(X)
         return mu + rng.normal(0.0, self.sigma, size=len(mu))
+
+    def save(self, path):
+        """Save to a folder: statsmodels results + sigma. No reference to this class."""
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        self.results.save(path / "ols_results.pickle", remove_data=True)
+        (path / "meta.json").write_text(json.dumps({"sigma": self.sigma}, indent=2))
+
+    @classmethod
+    def load(cls, path):
+        path = Path(path)
+        results = OLSResults.load(path / "ols_results.pickle")
+        sigma = json.loads((path / "meta.json").read_text())["sigma"]
+        return cls(results, sigma)

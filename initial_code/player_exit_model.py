@@ -190,16 +190,17 @@ calib = (oof[oof["model"] != "Base rate"]
  + theme_bw() + theme(legend_position="none", figure_size=(9, 4.5)))
 
 #%%
-import os, sys, joblib
-sys.path.append("samplers")                       # or make samplers a package with __init__.py
-from samplers.create_exit_features import ExitFeatureBuilder
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+import sys, joblib
+from pathlib import Path
 
-os.makedirs("samplers", exist_ok=True)
+SIM_ROOT = Path("../free_agency_refactor").resolve()
+sys.path.insert(0, str(SIM_ROOT))   # insert(0) so this package wins over any same-named one
 
-# Full labelled dataset: 2012-2016, deduplicated, 2017 excluded (no next season)
+from free_agency.useful_objects.create_exit_features import ExitFeatureBuilder
+
+MODEL_DIR = SIM_ROOT / "free_agency" / "samplers" / "player_exit_model"
+MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
 raw_cols = ["WOWY RAPM", "AGE", "collapse_years", "is_rookie"]
 train_df = df[df["season"] <= 2016].dropna(subset=raw_cols + ["is_player_last_season"])
 y = train_df["is_player_last_season"].astype(int)
@@ -207,23 +208,16 @@ y = train_df["is_player_last_season"].astype(int)
 builder = ExitFeatureBuilder()
 X = builder.fit_transform(train_df[raw_cols])
 
-# Same spec as the CV: scaler + effectively unpenalised logistic regression
 model = make_pipeline(StandardScaler(), LogisticRegression(C=1e6, max_iter=1000))
 model.fit(X, y)
 
-joblib.dump(model, "samplers/player_exit_model.joblib")
-joblib.dump(builder, "samplers/exit_feature_builder.joblib")
+joblib.dump(model, MODEL_DIR / "player_exit_model.joblib")
+joblib.dump(builder, MODEL_DIR / "exit_feature_builder.joblib")
 
-# Sanity check: reload and compare predictions; inspect coefficients
-m2 = joblib.load("samplers/player_exit_model.joblib")
-b2 = joblib.load("samplers/exit_feature_builder.joblib")
+m2 = joblib.load(MODEL_DIR / "player_exit_model.joblib")
+b2 = joblib.load(MODEL_DIR / "exit_feature_builder.joblib")
 p_new = m2.predict_proba(b2.transform(train_df[raw_cols]))[:, 1]
 assert np.allclose(p_new, model.predict_proba(X)[:, 1])
-
-print(f"Fitted on {len(train_df)} player-seasons, exit rate {y.mean():.3f}")
-print(pd.Series(model[-1].coef_[0], index=builder.FEATURES).round(3))   # standardised-scale coefficients
-
-
 #%%
 # import sys, joblib
 # sys.path.append("samplers")

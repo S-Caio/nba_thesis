@@ -3,43 +3,29 @@ import numpy as np
 
 @dataclass
 class ParameterHolder:
-    # Player attributes
-    loc_multiplier_rookies : float = 0.9
-    scale_multiplier_rookies: float = 1.1
-    potential_scale_multiplier_rookies: float = 1.0
-
     # Reward parameters
-    playoff_bonus: float = 0.5
+    # kappa_wins: float = 8.0 # Use this when reward is win-pct based
+    kappa_wins: float = 0.15 # Use this when reward is rank-based
+    playoff_bonus: float = 1
     # Tax parameters
     tax_multiplier: float = 0.015
-    tax_exponent: float = 1.5
-
-
-    season_noise_scale: float = 0.7
+    # tax_exponent: float = 1.5
 
 
 def draw_new_parameters(seed = None):
     rng = np.random.default_rng(seed) if seed else np.random.default_rng(18)
 
-    loc_multiplier_rookies = rng.beta(1, 1)
-    scale_multiplier_rookies = np.clip(rng.normal(1, 0.5), 0.1, 4.0)
-    potential_scale_multiplier_rookies = np.clip(rng.normal(1, 0.5), 0.1, 4.0)
+    kappa_wins = rng.lognormal(mean=np.log(8.0), sigma=0.5)
+    playoff_bonus = rng.uniform(0.0, 10)
 
-    playoff_bonus = rng.uniform(0.0, 2.0)
-
-    tax_multiplier = rng.beta(1.29, 85)
-    tax_exponent = rng.normal(1.5, 0.25)
-
-    season_noise_scale = np.clip(rng.normal(0.7, 0.25), 0.01, 4.0)
+    tax_multiplier = rng.beta(1.5, 80)
+    # tax_exponent = rng.exponential(1)
 
     return ParameterHolder(
-        loc_multiplier_rookies = loc_multiplier_rookies,
-        scale_multiplier_rookies = scale_multiplier_rookies,
-        potential_scale_multiplier_rookies = potential_scale_multiplier_rookies,
+        kappa_wins=kappa_wins,
         playoff_bonus = playoff_bonus,
         tax_multiplier=tax_multiplier,
-        tax_exponent=tax_exponent,
-        season_noise_scale = season_noise_scale
+        # tax_exponent=tax_exponent
     )
 
 

@@ -11,13 +11,13 @@ evolve_func, retirement_risk`).
 import numpy as np
 from scipy import stats
 
-from .constants import LeagueConfig, RATING, TEAM, AGE, CONTRACT_LEN, SALARY, POTENTIAL
+from .constants import LeagueConfig, RATING, TEAM, AGE, DRAFT_PICK_NUMBER, IS_ROOKIE, CONTRACT_LEN, SALARY, POTENTIAL
 from .state import LeagueState, _generate_players, RATING_LOC, RATING_SHAPE, POTENTIAL_SHAPE
 from .rosters import get_team_counts
 from .parameters import ParameterHolder
 
 # Plug in your real implementations here:
-from .utils import evolve_func, evolve_v2, evolve_v4, age_curve, retirement_risk
+from .utils import evolve_func, evolve_v2, evolve_v4, age_curve, exit_risk, evolve_v5
 
 
 def player_update(state: LeagueState) -> None:
@@ -28,35 +28,45 @@ def player_update(state: LeagueState) -> None:
     before evolve_func runs would make every player evolve using their
     *post-increment* age instead of the age they were that season.
     """
-    ratings = state.players[:, RATING].copy()
+    # ratings = state.players[:, RATING].copy()
     age = state.players[:, AGE].copy()
-    potential = state.players[:, POTENTIAL].copy()
+    # potential = state.players[:, POTENTIAL].copy()
+    # draft_pick_n = state.players[:, DRAFT_PICK_NUMBER]
 
     state.players[:, AGE] = age + 1
-    state.players[:, RATING] = [evolve_v4(r, a, p) for r, a, p in zip(ratings, age, potential)]
-    state.players[:, RATING] = np.clip(state.players[:, RATING], 0.1, np.inf)
+    state.players[:, RATING] = evolve_v5(state.players[:, [RATING, AGE, DRAFT_PICK_NUMBER]])
+    # state.players[:, RATING] = 
+    
+    # state.players[:, RATING] = [evolve_v4(r, a, p) for r, a, p in zip(ratings, age, potential)]
+    # state.players[:, RATING] = np.clip(state.players[:, RATING], 0.1, np.inf)
 
 
 def new_entrants(n_new_players: int,
-                rating_loc_multiplier:float, rating_shape_multiplier:float, potential_shape_multiplier:float,
-                age_mean: float = 21, age_std: float = 1) -> np.ndarray:
+                type = "rookie", impute_draft_num_rookies = False) -> np.ndarray:
 
     entrants = _generate_players(
         n_players = n_new_players,
-        rating_loc = rating_loc_multiplier * RATING_LOC,
-        rating_shape = rating_shape_multiplier * RATING_SHAPE,
-        potential_shape = potential_shape_multiplier * POTENTIAL_SHAPE,
-        age_mean = age_mean,
-        age_std=age_std,
+        type = type,
+        impute_draft_num_rookies=impute_draft_num_rookies
     )
-    return entrants[np.argsort(-entrants[:, POTENTIAL])]
+    return entrants[np.argsort(-entrants[:, RATING])]
 
+def draft_value(ratings: np.ndarray, ages: np.ndarray,
+                gamma: float = 0.9, horizon: int = 12) -> np.ndarray:
+    """
+    Proxy for E[sum_t gamma^t * r_t | r, a]: current rating times the
+    discounted number of seasons the player is expected to remain active.
+    Younger players get a longer (discounted) horizon.
+    """
+    A_MAX = 38  # age by which essentially everyone has retired; tune to your league
+    years_left = np.clip(A_MAX - ages, 1, horizon)
+    discount_sum = (1 - gamma ** years_left) / (1 - gamma)  # sum_{t<years_left} gamma^t
+    return ratings * discount_sum
 
 def pick_retirees(state: LeagueState, n_to_retire: int = 60) -> np.ndarray:
-    scores = retirement_risk(state.players[:, AGE])
-    probs = scores / np.sum(scores)
+    scores = exit_risk(state.players)
+    probs = scores / scores.sum()
     return np.random.choice(len(state.players), size=n_to_retire, p=probs, replace=False)
-
 
 def churn_player_pool(state: LeagueState, parameters: ParameterHolder, n_to_retire: int = 60) -> np.ndarray:
     """
@@ -74,10 +84,7 @@ def churn_player_pool(state: LeagueState, parameters: ParameterHolder, n_to_reti
     and replacement happen as one vectorized write.
     """
     retire_idx = pick_retirees(state, n_to_retire=n_to_retire)
-    entrants = new_entrants(n_new_players=n_to_retire,
-                            rating_loc_multiplier=parameters.loc_multiplier_rookies,
-                            rating_shape_multiplier=parameters.scale_multiplier_rookies,
-                            potential_shape_multiplier = parameters.potential_scale_multiplier_rookies)
+    entrants = new_entrants(n_new_players=n_to_retire)
     state.players[retire_idx] = entrants
     return retire_idx
 
@@ -135,8 +142,13 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
     dependency on retirement randomness.
     """
     # Sort rookie indices based on their rating in the player matrix (highest to lowest)
-    rookie_ratings = state.players[rookie_idx, RATING]
-    sorted_rookie_idx = rookie_idx[np.argsort(-rookie_ratings)]
+    # rookie_ratings = state.players[rookie_idx, RATING]
+    # # sorted_rookie_idx = rookie_idx[np.argsort(-rookie_ratings)]
+
+    # Use proxy for ratings + years of growth left
+    rookie_value = draft_value(state.players[rookie_idx, RATING],
+                           state.players[rookie_idx, AGE])
+    sorted_rookie_idx = rookie_idx[np.argsort(-rookie_value)]
 
     n_rookies = len(sorted_rookie_idx)
     team_counts = get_team_counts(state, config)
@@ -175,6 +187,8 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
             state.players[player_idx, TEAM] = agent_numeric_idx + 1
             state.players[player_idx, CONTRACT_LEN] = config.rookie_contract_len
             state.players[player_idx, SALARY] = config.rookie_salary
+            state.players[player_idx, DRAFT_PICK_NUMBER] = pick_num + 1  # 1-indexed overall pick
+
 
             team_counts[agent] += 1
             state.team_salaries[agent] += config.rookie_salary

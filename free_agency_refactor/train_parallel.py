@@ -48,22 +48,23 @@ if __name__ == "__main__":
         )
         .rl_module(rl_module_spec=RLModuleSpec(module_class=FreeAgencyMaskedModel))
         .training(
-            train_batch_size=512,
-            minibatch_size=512, 
-            num_epochs=5,
-            gamma = 0.997
+            train_batch_size_per_learner=600,   # 600 env_steps * 30 teams = 18,000 agent transitions
+            minibatch_size=512,                 # 4x lower peak RAM/VRAM during backprop
+            num_epochs=4,
+            gamma=0.997,
         )
         .experimental(_disable_preprocessor_api=True)
         .env_runners(
             num_env_runners=6,
             num_cpus_per_env_runner=1,
-            # num_gpus_per_env_runner=0,
+            rollout_fragment_length=100,        # 6 workers * 100 = 600 env_steps per iter!
+            sample_timeout_s=300.0,
         )
     )
 
     cfg = config.to_dict()
 
-    print(f"Train batch size = {cfg["train_batch_size"]}")
+    print(f"Train batch size = {cfg['train_batch_size']}")
     print(f"Rollout fragment length = {cfg["rollout_fragment_length"]}")
     print(f"Minibatch size: {cfg.get("minibatch_size")}")
 
@@ -89,7 +90,10 @@ if __name__ == "__main__":
         metrics_source = result.get("env_runners", result)
 
         # Extract episode metrics (populates once episodes start completing)
-        ep_reward_mean = metrics_source.get("episode_reward_mean", np.nan)
+        # ep_reward_mean = metrics_source.get("episode_reward_mean", np.nan)
+        ep_reward_mean = metrics_source.get(
+        "episode_return_mean", metrics_source.get("episode_reward_mean", np.nan)
+        )
         ep_len_mean = metrics_source.get("episode_len_mean", np.nan)
         
         # Extract completed episode count across versions
@@ -109,7 +113,7 @@ if __name__ == "__main__":
         end_time_iter = time.time()
         print(f"Time for iteration: {end_time_iter - start_time_iter}")
         
-        if i % 25 == 0:
+        if i % 200 == 0:
             print(f"Running 10-season evaluation episode...")
             eval_metrics = evaluate_and_log_policy(algo, n_seasons=10, csv_path = "free_agency_env_win_pct.csv", iteration = i)
 

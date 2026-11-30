@@ -55,7 +55,7 @@ def run_game_simulation(state: LeagueState, config: LeagueConfig, parameters: Pa
     # team_ratings = [state.teams[f"team_{i}"].dot(state.team_lineups[f"team_{i}"]) for i in range(config.n_teams)]
     state.team_adj_rating = calc_adj_team_ratings(state, config, state.team_lineups)
     team_ratings = list(state.team_adj_rating.values())
-    return play_season(team_ratings, game_list, noise_scale = parameters.season_noise_scale, pct_to_play=pct_to_play,
+    return play_season(team_ratings, game_list, pct_to_play=pct_to_play,
                        wins = wins, games_played=games_played)
 
 
@@ -98,13 +98,15 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
     standings_dict = {}
 
     for position, (team_idx, total_wins) in enumerate(ranked_teams, start=1):
+        win_pct = total_wins / 82
+        print(f"Team {team_idx} with win total {total_wins} and position {position} had a win percentage of {win_pct}")
         agent_name = f"team_{team_idx}"
         made_playoffs = position <= PLAYOFF_CUTOFF
         salary = state.team_salaries[agent_name]
         # print(f"TEAM SALARY for team {agent_name} and idx{team_idx} IS {salary}")
         
 
-        reward_val = reward_func(position, made_playoffs, parameters.playoff_bonus)
+        reward_val = reward_func(position, made_playoffs, playoff_bonus = parameters.playoff_bonus, kappa = parameters.kappa_wins)
         tax_val = luxury_tax(salary, config.luxury_tax_threshold, parameters)
         if made_playoffs:
             # reward_val += parameters.playoff_bonus # Already handled in reward_func

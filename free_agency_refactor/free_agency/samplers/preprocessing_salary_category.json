@@ -1,0 +1,56 @@
+{
+  "target": "salary_category",
+  "raw_cols": [
+    "rapm_lag",
+    "age",
+    "is_rookie",
+    "missing_lag_vet",
+    "season",
+    "year_of_contract_collapse",
+    "draft_number",
+    "collapse_years"
+  ],
+  "design_cols": [
+    "rapm_lag",
+    "age",
+    "age_squared",
+    "is_rookie",
+    "missing_lag_vet",
+    "new_CBA",
+    "year_of_contract_collapse",
+    "draft_number",
+    "draft_number_squared",
+    "undrafted",
+    "is_rookie_undrafted",
+    "collapse_years"
+  ],
+  "continuous_cols": [
+    "rapm_lag",
+    "age",
+    "age_squared",
+    "year_of_contract_collapse",
+    "draft_number",
+    "draft_number_squared",
+    "collapse_years"
+  ],
+  "mean": {
+    "rapm_lag": -0.5685689704617151,
+    "age": 27.144250071694866,
+    "age_squared": 756.1313449956983,
+    "year_of_contract_collapse": 2.0215084599942643,
+    "draft_number": 28.809291654717523,
+    "draft_number_squared": 1241.322626899914,
+    "collapse_years": 2.1995985087467735
+  },
+  "std": {
+    "rapm_lag": 1.776193622985584,
+    "age": 4.396200121241772,
+    "age_squared": 252.80257107824832,
+    "year_of_contract_collapse": 1.0954695817599067,
+    "draft_number": 20.28460847697998,
+    "draft_number_squared": 1363.3007231515276,
+    "collapse_years": 1.141090790503625
+  },
+  "new_cba_season": 2016,
+  "undrafted_draft_number": 61
+}

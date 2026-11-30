@@ -22,10 +22,14 @@ from .constants import (LeagueConfig,
 from .useful_objects.age_distribution import AgeDistribution
 from .useful_objects.pmf_sampling import load_pmf, sample_pmf
 from .useful_objects.player_models import RFSampler
+from pathlib import Path
 #%%
 ### Loading samplers
 # Paths
-SAMPLER_PATH = "../../initial_code/samplers"
+# Resolves to /d/hpc/home/cs67685/nba_thesis/free_agency_refactor/free_agency/samplers
+# regardless of where bash, Jupyter, or Ray workers run from
+PROJECT_ROOT = Path(__file__).resolve().parent
+SAMPLER_PATH = PROJECT_ROOT / "samplers"
 
 VET_AGE_PATH = f"{SAMPLER_PATH}/primitives/vet_age_distribution.json"
 ROOKIE_AGE_PATH = f"{SAMPLER_PATH}/primitives/rookie_age_distribution.json"
@@ -236,10 +240,3 @@ def initial_endowment(state, config):
     ranges = np.asarray(config.salary_ranges, dtype=float)
     salaries = ranges[np.abs(ranges[None, :] - salary_sim[:, None]).argmin(axis=1)]  # snap to the sim's grid
     state.players[players_to_assign, SALARY] = salaries
-
-    import pandas as pd
-    print(np.bincount(c_lengths))
-    print()
-    print(pd.crosstab(pd.cut(rating, 5), c_lengths))
-    print()
-    print(pd.crosstab(pd.cut(rating, 5), salaries))

@@ -71,7 +71,7 @@ class FreeAgencyEnv(ParallelEnv):
                 "free_agents" : Box(low=-1, high=np.inf,
                                       shape=(
                                           self.config.n_free_agents,
-                                          N_PLAYER_COLS - 1), # NPLAYER_COLS - 1 because I delete POTENTIAL from the observations.
+                                          N_PLAYER_COLS), # NPLAYER_COLS - 1 because I delete POTENTIAL from the observations.
                                     dtype=np.float32),
                 "my_team": Box(low=0, high=np.inf, shape=(self.config.players_per_team,), dtype=np.float32),
                 "my_team_rating" : Box(low = 0, high = np.inf, shape = (1, ), dtype = np.float32),
@@ -106,7 +106,7 @@ class FreeAgencyEnv(ParallelEnv):
             "phase" : self.league.phase,
             "games_played_pct" : np.array([self.league.team_pct_played[agent]], dtype = np.float32),
             # "player_market": self.league.players.astype(np.float32),
-            "free_agents" : occlude_column(self.free_agents.astype(np.float32), POTENTIAL),
+            "free_agents" : self.free_agents.astype(np.float32),
             "my_team": self.league.teams[agent].astype(np.float32),
             "my_team_rating": np.array([np.sum(self.league.teams[agent])], dtype=np.float32),
             "relative_team_strength" : np.array([self.rel_strength[agent]], dtype=np.float32),

@@ -91,7 +91,7 @@ samples_skewnorm = skewnorm.rvs(
 # Sample KDE
 kde = gaussian_kde(data)
 samples_kde = kde.resample(10_000).ravel()
-with open("samplers/primitives/wowy_rapm_kde_vets.pkl", "wb") as f:
+with open("../free_agency_refactor/free_agency/samplers/primitives/wowy_rapm_kde_vets.pkl", "wb") as f:
     pickle.dump(kde, f)
 
 # Sample pearson 3
@@ -131,7 +131,7 @@ p_rookies = (
 )
 p_rookies.show()
 
-with open("samplers/primitives/wowy_rapm_kde_rookies.pkl", "wb") as f:
+with open("../free_agency_refactor/free_agency/samplers/primitives/wowy_rapm_kde_rookies.pkl", "wb") as f:
     pickle.dump(rookies_kde, f) 
 
 #%%
@@ -449,11 +449,11 @@ print("mu:", age_dist.mu)
 print("sigma:", age_dist.sigma)
 
 # Save the fitted model
-age_dist.save("samplers/primitives/rookie_age_distribution.json")
+age_dist.save("../free_agency_refactor/free_agency/samplers/primitives/rookie_age_distribution.json")
 
 # Reopen it later, without fitting again
 age_dist = AgeDistribution.load(
-    "samplers/primitives/rookie_age_distribution.json"
+    "../free_agency_refactor/free_agency/samplers/primitives/rookie_age_distribution.json"
 )
 
 # Sample 10,000 rookie ages
@@ -465,7 +465,7 @@ samples = age_dist.sample(
 print(samples[:20])
 
 # print("Saving as a pickle")
-# with open("samplers/rookies_age_sampler.pkl", "wb") as f:
+# with open("../free_agency_refactor/free_agency/samplers/rookies_age_sampler.pkl", "wb") as f:
 #     pickle.dump(age_dist, f) 
 #     print("Saved successfully!")
 
@@ -500,9 +500,9 @@ comparison = pd.DataFrame({
     + theme_minimal()
 ).show()
 
-vet_age_distribution.save("samplers/primitives/league_age_distribution.json")
+vet_age_distribution.save("../free_agency_refactor/free_agency/samplers/primitives/vet_age_distribution.json")
 
-# with open("samplers/all_league_age_sampler.pkl", "wb") as f:
+# with open("../free_agency_refactor/free_agency/samplers/all_league_age_sampler.pkl", "wb") as f:
 #     pickle.dump(vet_age_distribution, f) 
 #     print("Saved sampler successfully!")
 #%%
@@ -756,28 +756,205 @@ print(main.reindex(main["resid"].abs().sort_values(ascending=False).index)
 
 #%%
 #%%
-import sys, joblib
-sys.path.append("samplers")
-from samplers.rapm_model import NextSeasonRAPMModel
+# ================= POSTERIOR PREDICTIVE CHECK =================
+# Simulate next-season RAPM from the model (mean + Gaussian noise), conditioned on each
+# player's ACTUAL lag/age/draft inputs, and compare to the actual distribution.
+#
+# USE_OOF = False -> one model fit on all data (what goes into the simulation).
+# USE_OOF = True  -> expanding-window fits, each season simulated from a model that
+#                    never saw it (stricter test; first MIN_TRAIN_SEASONS seasons skipped).
+
+USE_OOF = True
+R = 200                  # number of replicated datasets
+N_POOL_REPS = 20         # replicates pooled for the per-season density overlay
+rng = np.random.default_rng(2024)
+
+ppc = lag_df.dropna(subset=["rapm_next", "rapm_lag", "age_next", "draft_position"]).copy()
+ppc["age_next"] = ppc["age_next"].astype(float)
+seasons_ppc = sorted(ppc["season"].unique())
+
+if not USE_OOF:
+    full_fit = smf.ols(FORMULA, data=ppc).fit()
+    eval_seasons = seasons_ppc
+else:
+    eval_seasons = seasons_ppc[MIN_TRAIN_SEASONS:]
+
+QS = {"p10": 0.10, "p50": 0.50, "p90": 0.90}
+
+def summarise(sims):
+    """sims: (R, n) -> dict of per-replicate stats, each shape (R,)"""
+    out = {"mean": sims.mean(axis=1), "sd": sims.std(axis=1, ddof=1)}
+    for k, q in QS.items():
+        out[k] = np.quantile(sims, q, axis=1)
+    return out
+
+def summarise_actual(x):
+    out = {"mean": x.mean(), "sd": x.std(ddof=1)}
+    for k, q in QS.items():
+        out[k] = np.quantile(x, q)
+    return out
+
+stat_rows, hist_rows, actual_rows = [], [], []
+
+for season in eval_seasons:
+    test = ppc[ppc["season"] == season]
+    label = test["season_afterwards"].iloc[0]           # the season being predicted
+
+    if USE_OOF:
+        train = ppc[ppc["season"] < season]             # "YYYY-YY" strings sort chronologically
+        fit = smf.ols(FORMULA, data=train).fit()
+    else:
+        fit = full_fit
+
+    mu = fit.predict(test).to_numpy()
+    sigma = np.sqrt(fit.scale)
+    sims = mu[None, :] + rng.normal(0, sigma, size=(R, len(mu)))   # (R, n)
+    actual = test["rapm_next"].to_numpy()
+
+    sim_stats = summarise(sims)
+    act_stats = summarise_actual(actual)
+    for stat in act_stats:
+        stat_rows.append({
+            "season": label, "stat": stat, "actual": act_stats[stat],
+            "lo": np.quantile(sim_stats[stat], 0.025),
+            "mid": np.median(sim_stats[stat]),
+            "hi": np.quantile(sim_stats[stat], 0.975),
+        })
+
+    hist_rows.append(pd.DataFrame({"season": label, "source": "Simulated",
+                                   "value": sims[:N_POOL_REPS].ravel()}))
+    hist_rows.append(pd.DataFrame({"season": label, "source": "Actual", "value": actual}))
+
+stats_df = pd.DataFrame(stat_rows)
+hist_df = pd.concat(hist_rows, ignore_index=True)
+stats_df["stat"] = pd.Categorical(stats_df["stat"], ["mean", "sd", "p10", "p50", "p90"])
+stats_df["inside_band"] = (stats_df["actual"] >= stats_df["lo"]) & (stats_df["actual"] <= stats_df["hi"])
+
+print(f"Mode: {'out-of-fold' if USE_OOF else 'in-sample'}")
+print("Share of actual stats inside the 95% predictive band, by statistic:")
+print(stats_df.groupby("stat", observed=True)["inside_band"].mean().round(2))
+
+# ---------- 1. Per-season histograms: actual vs simulated ----------
+actual_only = hist_df[hist_df["source"] == "Actual"]
+sim_only = hist_df[hist_df["source"] == "Simulated"]
+
+(ggplot()
+ + geom_histogram(aes(x="value", y=after_stat("density")), data=actual_only,
+                  bins=30, fill="steelblue", alpha=0.45)
+ + geom_density(aes(x="value"), data=sim_only, color="red", size=0.8)
+ + facet_wrap("season", scales="free_y")
+ + labs(x="Next-season RAPM", y="Density",
+        title="Posterior predictive check by season",
+        subtitle="Blue bars = actual, red line = simulated from model")
+ + theme_bw()).show()
+# Quantile bands of next-season RAPM per season, actual vs simulated
+q = (hist_df.groupby(["season", "source"])["value"]
+            .quantile([0.05, 0.25, 0.5, 0.75, 0.95])
+            .unstack()
+            .reset_index())
+q.columns = ["season", "source", "q05", "q25", "q50", "q75", "q95"]
+
+colors = {"Actual": "steelblue", "Simulated": "red"}
+
+(ggplot(q, aes(x="season", group="source", fill="source", color="source"))
+ + geom_ribbon(aes(ymin="q05", ymax="q95"), alpha=0.15, color="none")   # 5th-95th percentile
+ + geom_ribbon(aes(ymin="q25", ymax="q75"), alpha=0.30, color="none")   # 25th-75th percentile
+ + geom_line(aes(y="q50"), size=1)                                       # median
+ + scale_fill_manual(values=colors)
+ + scale_color_manual(values=colors)
+ + labs(x="Predicted season", y="Next-season RAPM",
+        fill="", color="",
+        title="Distribution of RAPM over time: actual vs simulated",
+        subtitle="Line = median, dark band = middle 50% of players, light band = middle 90%")
+ + theme_bw()
+ + theme(axis_text_x=element_text(rotation=45, hjust=1),
+         figure_size=(10, 5))).show()
+
+# ---------- Q-Q plot: actual vs simulated quantiles ----------
+# Dense grid in the middle, extra points in the tails
+probs = np.unique(np.concatenate([
+    np.linspace(0.01, 0.99, 99),
+    [0.001, 0.0025, 0.005, 0.995, 0.9975, 0.999],
+]))
+
+qq = pd.DataFrame({
+    "prob": probs,
+    "simulated": np.quantile(sim_only["value"], probs),
+    "actual": np.quantile(actual_only["value"], probs),
+})
+qq["diff"] = qq["actual"] - qq["simulated"]
+
+lim = (min(qq["simulated"].min(), qq["actual"].min()) - 0.5,
+       max(qq["simulated"].max(), qq["actual"].max()) + 0.5)
+
+(ggplot(qq, aes("simulated", "actual"))
+ + geom_abline(slope=1, intercept=0, linetype="dashed", color="grey")
+ + geom_point(color="steelblue", size=2)
+ + coord_equal(xlim=lim, ylim=lim)
+ + labs(x="Simulated RAPM quantile", y="Actual RAPM quantile",
+        title="Q-Q plot: actual vs simulated next-season RAPM",
+        subtitle="On the dashed line = distributions match")
+ + theme_bw()).show()
+
+# Detrended version: easier to see where the mismatch is
+(ggplot(qq, aes("prob", "diff"))
+ + geom_hline(yintercept=0, linetype="dashed", color="grey")
+ + geom_line(color="steelblue") + geom_point(color="steelblue", size=1.5)
+ + labs(x="Quantile level", y="Actual - simulated quantile",
+        title="Q-Q difference by quantile level",
+        subtitle="Above 0 = real league has higher values than the model produces")
+ + theme_bw()).show()
+
+
+# ---------- 4. Pooled across all seasons ----------
+pooled_actual = actual_only["value"].to_numpy()
+pooled_sim = sim_only["value"].to_numpy()
+pooled = pd.DataFrame({
+    "source": ["Actual"] * len(pooled_actual) + ["Simulated"] * len(pooled_sim),
+    "value": np.concatenate([pooled_actual, pooled_sim]),
+})
+(ggplot(pooled, aes("value", color="source"))
+ + geom_density(size=1)
+ + labs(x="Next-season RAPM", title="Pooled predictive check (all seasons)")
+ + theme_bw()).show()
+
+# Tail check: how often do we get extreme players?
+for thr in (3, -3):
+    act = np.mean(pooled_actual > thr) if thr > 0 else np.mean(pooled_actual < thr)
+    sim = np.mean(pooled_sim > thr) if thr > 0 else np.mean(pooled_sim < thr)
+    print(f"P(RAPM {'>' if thr > 0 else '<'} {thr}): actual={act:.4f}, simulated={sim:.4f}")
+
+#%%
+#%%
+import sys
+from pathlib import Path
+sys.path.append(str(Path("../free_agency_refactor").resolve()))
+from free_agency.useful_objects.rapm_model import NextSeasonRAPMModel
+
+MODEL_DIR = Path("../free_agency_refactor/free_agency/samplers/next_season_rapm_model")
 
 lag_fit = lag_df.reset_index(drop=True)
 rapm_model = NextSeasonRAPMModel.fit(lag_fit)
-joblib.dump(rapm_model, "samplers/next_season_rapm_model.joblib")
+rapm_model.save(MODEL_DIR)
+
+# lag_fit = lag_df.reset_index(drop=True)
+# rapm_model = NextSeasonRAPMModel.fit(lag_fit)
+# joblib.dump(rapm_model, "../free_agency_refactor/free_agency/samplers/next_season_rapm_model.joblib")
 
 # Sanity check: reload, compare with the in-notebook OLS fit
-m2 = joblib.load("samplers/next_season_rapm_model.joblib")
-cols = ["rapm_lag", "age_next", "draft_position"]
-ref = smf.ols(NextSeasonRAPMModel.FORMULA, data=NextSeasonRAPMModel._clean(lag_fit)).fit()
-assert np.allclose(m2.predict(lag_fit[cols]), ref.predict(NextSeasonRAPMModel._clean(lag_fit)))
+# m2 = joblib.load(MODEL_DIR)
+# cols = ["rapm_lag", "age_next", "draft_position"]
+# ref = smf.ols(NextSeasonRAPMModel.FORMULA, data=NextSeasonRAPMModel._clean(lag_fit)).fit()
+# assert np.allclose(m2.predict(lag_fit[cols]), ref.predict(NextSeasonRAPMModel._clean(lag_fit)))
 
-print(f"Residual SD: {m2.sigma:.3f}")
-print(m2.results.params.round(4))
+# print(f"Residual SD: {m2.sigma:.3f}")
+# print(m2.results.params.round(4))
 
 #%%
 ###### USAGE IN SIMULATION
 import sys, joblib
-sys.path.append("samplers")
-rapm_model = joblib.load("samplers/next_season_rapm_model.joblib")
+sys.path.append("../free_agency_refactor/free_agency/samplers")
+rapm_model = NextSeasonRAPMModel.load(MODEL_DIR)
 
 mu = rapm_model.predict(players_df)            # expected next RAPM
 rapm_next = rapm_model.sample(players_df, random_state=1)   # with noise

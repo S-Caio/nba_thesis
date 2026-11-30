@@ -35,7 +35,6 @@ def generate_exact_nba_schedule(n_teams=30):
 def play_season(
     team_ratings,
     game_list,
-    noise_scale,
     pct_to_play=1/5,
     wins=None,
     games_played=None,

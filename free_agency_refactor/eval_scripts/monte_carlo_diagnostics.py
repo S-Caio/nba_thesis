@@ -23,6 +23,7 @@ p.show()
 #%%
 from scipy.stats import norm
 BANDWIDTH = 0.02
+N_EPISODES = 200
 
 # Faceted by season
 df["season"] = pd.Categorical(df["season"])
@@ -46,9 +47,20 @@ def fixed_kde(x, grid, bandwidth=BANDWIDTH):
     return kernels.mean(axis=1)
 
 
-episode_densities = []
+sampled_groups = (
+    df[["season", "episode"]]
+    .drop_duplicates()
+    .sample(n=N_EPISODES)
+)
 
-for (season, episode), g in df.groupby(["season", "episode"]):
+
+episode_densities = []
+for season, episode in sampled_groups.itertuples(index=False):
+    g = df[
+        (df["season"] == season) &
+        (df["episode"] == episode)
+    ]
+
     x = g["win_pct"].dropna().to_numpy()
 
     if len(x) < 2 or np.ptp(x) == 0:
@@ -64,12 +76,12 @@ for (season, episode), g in df.groupby(["season", "episode"]):
         })
     )
 
-print("Collected episode-season densities")
-
 episode_density_df = pd.concat(
     episode_densities,
     ignore_index=True
 )
+print("Collected episode-season densities")
+
 
 mean_density_df = (
     episode_density_df
@@ -123,7 +135,7 @@ p_all_densities = (
             group="episode",
         ),
         color="#6BAFD67B",
-        alpha=0.001,
+        alpha=0.01,
         size=0.05,
     )
     + geom_line(

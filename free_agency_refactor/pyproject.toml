@@ -1,0 +1,6 @@
+[project]
+name = "nba_sim"
+version = "0.1.0"
+
+[tool.setuptools.packages.find]
+include = ["training_utils*", "free_agency*", "sim_study*"]

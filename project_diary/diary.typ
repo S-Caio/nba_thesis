@@ -982,6 +982,33 @@ Moments:
   - *Weaknesses*
     - Requires long data periods
     - Sensitive to unintended player exits: Unplanned player retirements can increase payroll volatility without active manager decisions.
+  
+== November 27, 2026
+
+Yet again an overly long hiatus from writing here. I apologise. Good news is that I did a lot of reduced-form estimation during this time, so there is a lot less to calibrate when we reach our SMM loop. The models that I tried showed decent --- but far from great --- performance, and there is a bunch I still need to do to correct them, but they are a good step for now.
+
+I am now currently running the training loop to see what sort of policy the model finds and then I think I will finally be able to start identifying the parameters of my utility function. This has also been simplified. Now it is the following:
+$
+  U(w_i, x_i, s_i) = R(w_i, x_i) - C(s_i)
+$
+Where reward $R(w_i, x_i)$ is a function of win percentage $w_i$ and final ranking position $x_i$:
+$
+  R(w_i, x_i) = 1/(1 + exp(-kappa (w_i - 0.5))) + chi bold(1)[x_i <= 16]
+$
+So as you can see, I substituted ranking for win percentage in the first term. It is now a logistic function, which I am hoping will take into consideration that winning one more when you are already atop the standings isn't all that valuable, while winning when in the middle of the standings is very valuable. The playoff term remains the same.
+
+And the cost function has also been simplified.
+
+Let $E_i = max(0, S_i - tau_"tax")$ denote team $i$'s payroll above the luxury tax threshold $tau_"tax"$, and let $k = floor(max(0, E_i - 20) / 5)$. The luxury tax penalty $T(S_i)$ is:
+
+$ T(S_i) = lambda_"tax" [ &1.50 E_i + 0.25 max(0, E_i - 5) + 0.75 max(0, E_i - 10) \
+&+ 0.75 max(0, E_i - 15) + 1.25 k(k + 1) + 0.50 (k + 1) max(0, E_i - 20 - 5k) ] $
+
+Ok, maybe it doesn't look all that simplified if I write it like this. But actually this is just progressive taxation with the actual rates used from 2013-14 onwards, all the way to the 2022-23 CBA. Now there is only one parameter we need to tune: $lambda_"tax"$.
+
+The good news is also that I don't necessarily need to calibrate the discount rate either. Apparently in the original Rust paper he says that any discount rate can rationalise a policy, so it is common practice to set discount rates manually and just perform sensitivity analysis later on. Quite cool, right?
+
+But to be clear, it may still be possible to identify the discount rate. Specifically, with the 2011 CBA they announced the new tax policy but it only became active in 2013-14, so teams had time to prepare. In this period is where identification lies. For now though, let's keep it simple.
 
 #pagebreak()
 
@@ -989,34 +1016,28 @@ Moments:
 
 = To-Do (short-term)
 
-- $checkmark$ Action masking
-- $checkmark$ Allow teams to see their place in the standings, as well as their strength score alongside other teams.
 - (At least worth thinking about.) Instead of having a fixed player cohort, maybe I can use Deep Sets.
   - Gemini suggested a useful idea: build a player encoder that every player passes through. Then take the mean or maximum embedding as a "global context" variable, which is appended to the matrix.
   - Update on this: I currently use a convolutional layer to pass through all players. The cohort is still a fixed size, but the weight-sharing should help speed up training.
-- $checkmark$ Allow teams to sign players (free agency).
-  - Initially, agents will be able to observe player ratings to make the simulation simpler.
-  - Add player preferences based on a team's past success and the salary they are offering.
-- $checkmark$ Player evolution (easier)
-- $checkmark$ Player retirement
-- $checkmark$ New players entering the league
-- $checkmark$ Add lagged observations of team strength and team win percentage
-- Add one extra simulation round
+- Change evaluation scripts to only assess calibration based on the pre-2019 NBA. Would be a fairer test.
+- Team currently have no noise in their player evaluation for drafting. I should probably add that. 
+  - The paths themselves aren't all that predictable, but they get a heuristic look at how valuable players are.
+- Moreover, perhaps they should be able to see a noisy version of the mean rating of the top 5% players. What I mean by this is that teams may have a larger incentive to tank if they think a transformational player will be in the draft. 
+- Alongside the above idea, it may be possible to model draft classes as having variable mean/scale, such that we get variation fro year-to-year.
+- Heckman-adjustment model between surviving players and player evolutions --- corrects for survivorship bias.
+- Maybe teams should see not just their own player's ratings, but individual contracts, ages, and so on.
+
+
+== Low priority:
 - Create heuristic policy
 - Create league of opponents
-- $checkmark$ Make players care about salary $dot$ years, not just salary
-- $checkmark$ Add future cap hits into list of observables: salaries that we already know will be in the next few season's cap.
-- Change evaluation scripts to only assess calibration based on the pre-2019 NBA. Would be a fairer test.
 - To think about: instead of using mean player embeddings, use some sort of team-conditioned attention that, given a team's current position in the market, highlights the most important players.
 
 
 = To-Do (long-term)
 
-- `PettingZoo` environment where agents can sign players during the off-season.
 - `PettingZoo` environment where agents can trade players.
-- `PettingZoo` environment where agents can draft young players.
 - Calibration of parameters (very long-term).
-- Survival analysis for ageing players.
 
 
 = Weaknesses
@@ -1025,5 +1046,4 @@ Moments:
 - Network currently is primed to learn simply the ordering of players --- as in player with id 1 is great, player with id 300 is terrible. Perhaps a Deep Sets/Attention approach might be better. 
 - Parameters are largely guesstimated.
 - The game simulation is too simplistic.
-- No cap holds weakens realism.
 - Luxury tax rate doesn't change for repeater tax teams.

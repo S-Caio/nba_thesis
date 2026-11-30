@@ -15,3 +15,4 @@ rllib_checkpoints/
 __pycache__/
 
 *.pycinitial_code/results_rapm_reg/rapm_full_fit.rds
+*.rds

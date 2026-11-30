@@ -29,7 +29,7 @@ def pick_allowed_action(action_mask):
 # r_dict = {"season_0" : get_ratings(env), ty}
 
 records = []
-SIM_PER_TYPE = 500
+SIM_PER_TYPE = 200
 TYPES = ["v3"]
 
 print("Starting simulations!")
