@@ -27,6 +27,9 @@ if __name__ == "__main__":
 
     register_env("free_agency_v1", env_creator)
 
+    env = FreeAgencyEnv()
+    print(f"The params are: kappa wins = {env.parameters.kappa_wins}, playoff bonus = {env.parameters.playoff_bonus}, tax multiplier = {env.parameters.tax_multiplier}")
+
     process = psutil.Process(os.getpid())
     print(process.memory_info().rss / 1024**3)
 

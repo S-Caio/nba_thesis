@@ -41,7 +41,7 @@ if __name__ == "__main__":
     process = psutil.Process(os.getpid())
     print(process.memory_info().rss / 1024**3)
 
-    sample_env = ParallelPettingZooEnv(FreeAgencyEnv())
+    sample_env = ParallelPettingZooEnv(FreeAgencyEnv(parameters = params))
     obs_space = sample_env.observation_space["team_0"]
     act_space = sample_env.action_space["team_0"]
 
@@ -129,15 +129,15 @@ if __name__ == "__main__":
         #     eval_metrics = evaluate_and_log_policy(algo, n_seasons=10, csv_path = "free_agency_env_win_pct.csv", iteration = i)
 
         if i % 100 == 0:
-            # periodic_path = algo.save(checkpoint_dir="./rllib_checkpoints/periodic")
-            path = os.path.abspath("./rllib_checkpoints/saves")
+            # periodic_path = algo.save(checkpoint_dir="./ground_truth_checkpoints/periodic")
+            path = os.path.abspath("./ground_truth_checkpoints/saves")
             periodic_path = algo.save_to_path(path)
             print(f"Periodic checkpoint saved at: {periodic_path}")
 
         process = psutil.Process(os.getpid())
         print("Memory info: ", process.memory_info().rss / 1024**3)
         
-    final_path = algo.save(checkpoint_dir="./rllib_checkpoints/final")
+    final_path = algo.save(checkpoint_dir="./ground_truth_checkpoints/final")
     print(f"\n Training complete! Final model saved to: {final_path}")
     end_time = time.time()
     print(f"Training for {ITER} iterations took {end_time - start_time}")

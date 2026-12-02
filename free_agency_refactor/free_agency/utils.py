@@ -65,7 +65,7 @@ def age_curve(age):
         return 2.0 * np.exp(-0.03 * (27 - age))
     return 2.0 * np.exp(-0.03 * (age - 27))
 
-def reward_func(position, made_playoffs, playoff_bonus, kappa = 0.15):
+def reward_func(position, made_playoffs, playoff_bonus, kappa):
     position_reward = np.exp(-kappa * (position- 1))
     # win_reward = 1.0 / (1.0 + np.exp(-kappa * (win_pct - 0.5)))
     playoff_reward = playoff_bonus if made_playoffs else 0.0

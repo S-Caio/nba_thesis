@@ -57,7 +57,7 @@ class FreeAgencyEnv(ParallelEnv):
         self.n_actions = self.n_contract_actions + self.n_lineup_actions + 1
 
         self.persist_params = persist_params # Basically whether to change parameters at every reset or not
-        self.parameters = parameters or ParameterHolder()
+        self.parameters = ParameterHolder() if parameters is None else parameters
         
 
         # self.max_moves = 1_000
@@ -73,8 +73,8 @@ class FreeAgencyEnv(ParallelEnv):
                                           self.config.n_free_agents,
                                           N_PLAYER_COLS), # NPLAYER_COLS - 1 because I delete POTENTIAL from the observations.
                                     dtype=np.float32),
-                "my_team": Box(low=0, high=np.inf, shape=(self.config.players_per_team,), dtype=np.float32),
-                "my_team_rating" : Box(low = 0, high = np.inf, shape = (1, ), dtype = np.float32),
+                "my_team": Box(low=-np.inf, high=np.inf, shape=(self.config.players_per_team,), dtype=np.float32),
+                "my_team_rating" : Box(low = -np.inf, high = np.inf, shape = (1, ), dtype = np.float32),
                 "relative_team_strength" : Box(low = -np.inf, high = np.inf, shape = (1, ), dtype = np.float32),
                 "my_team_avg_age" : Box(low = 18, high = 40, shape = (1,), dtype = np.float32),
                 "n_players_team" : Box(low = 0, high = 10, shape = (1,), dtype = np.int8),
@@ -85,7 +85,7 @@ class FreeAgencyEnv(ParallelEnv):
                 "standing" : Box(low=0, high=1, shape=(1,), dtype=np.float32),
                 "has_history": Box(low=0, high=1, shape=(1,), dtype=np.float32),
                 "win_pct_history": Box(low=0, high=1, shape=(HISTORY_WINDOW,), dtype=np.float32),
-                "rating_history": Box(low=0, high=np.inf, shape=(HISTORY_WINDOW,), dtype=np.float32),
+                "rating_history": Box(low=-np.inf, high=np.inf, shape=(HISTORY_WINDOW,), dtype=np.float32),
                 "history_mask": Box(low=0, high=1, shape=(HISTORY_WINDOW,), dtype=np.int8),
                 "cap_projection" : Box(low = 0, high = 1, shape = (CAP_HORIZON, ), dtype = np.float32),
             })
@@ -263,6 +263,22 @@ class FreeAgencyEnv(ParallelEnv):
         wins=self.wins,
         games_played=self.games_played,
         )
+        # # Run once at the end of a regular season (when pct_played == 1.0)
+        # ratings = np.array([self.league.team_adj_rating[f"team_{i}"] for i in range(30)])
+        # diffs = [ratings[a] - ratings[b] for a, b in self.g_list]
+        # abs_diffs = np.abs(diffs)
+
+        # print(f"Team ratings -> min: {ratings.min():.2f}, max: {ratings.max():.2f}, std: {ratings.std():.2f}")
+        # print(f"Matchup |diff| -> median: {np.median(abs_diffs):.2f}, 90th pct: {np.percentile(abs_diffs, 90):.2f}, max: {abs_diffs.max():.2f}")
+
+        # for tau in [1.0, 2.0, 3.0, 4.0, 5.0]:
+        #     probs = 1 / (1 + np.exp(-np.array(diffs) / tau))
+        #     # Expected wins per team across the 82-game schedule
+        #     exp_wins = np.zeros(30)
+        #     for (a, b), p in zip(self.g_list, probs):
+        #         exp_wins[a] += p
+        #         exp_wins[b] += (1 - p)
+        #     print(f"tau={tau:.1f} | Expected best team: {exp_wins.max():.1f} W, worst team: {exp_wins.min():.1f} W, max single-game prob: {probs.max():.1%}")
 
         self.playing_iter_counter += 1 # To track where changes to lineups were made
 

@@ -25,6 +25,20 @@ from samplers.age_distribution import AgeDistribution
 from samplers.rapm_model import NextSeasonRAPMModel
 
 #%%
+# from free_agency.utils import luxury_tax
+
+# def reward_func(win_pct, made_playoffs, playoff_bonus, kappa = 0.15):
+#     # position_reward = np.exp(-kappa * (position- 1))
+#     win_reward = 1.0 / (1.0 + np.exp(-kappa * (win_pct - 0.5)))
+#     playoff_reward = playoff_bonus if made_playoffs else 0.0
+#     return win_reward + playoff_reward 
+
+# r = reward_func(0.75, True, playoff_bonus = 1.0, kappa = 15)
+
+# t = luxury_tax(150, 120, ParameterHolder(tax_multiplier=0.02))
+
+# print(f"Reward of {r:.4f} and tax of {t:.4f}, for net utility of {(r - t):.4f}")
+#%%
 env = FreeAgencyEnv(persist_params=True)
 observations, info = env.reset()
 

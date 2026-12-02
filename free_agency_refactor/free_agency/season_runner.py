@@ -99,7 +99,7 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
 
     for position, (team_idx, total_wins) in enumerate(ranked_teams, start=1):
         win_pct = total_wins / 82
-        print(f"Team {team_idx} with win total {total_wins} and position {position} had a win percentage of {win_pct}")
+        # print(f"Team {team_idx} with win total {total_wins} and position {position} had a win percentage of {win_pct}")
         agent_name = f"team_{team_idx}"
         made_playoffs = position <= PLAYOFF_CUTOFF
         salary = state.team_salaries[agent_name]
@@ -115,6 +115,8 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
             draft_seed = seed_position(position)
             draft_position = order_dict[draft_seed]
             # reward_val = reward_func(draft_position, k=0.4)
+
+        print(f"Team {team_idx} with win total {total_wins} and position {position} had a win percentage of {win_pct} and salary of {salary}, yielding a reward of {reward_val} and tax val of {tax_val}, w/ net utility {reward_val - tax_val}")
 
         entry = StandingEntry(
             agent_name=agent_name,
