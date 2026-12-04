@@ -14,5 +14,9 @@ rllib_checkpoints/
 
 __pycache__/
 
-*.pycinitial_code/results_rapm_reg/rapm_full_fit.rds
+*.pyc
+
 *.rds
+
+# Raw play-by-play (re-downloadable, large)
+initial_code/data/raw/pbp/

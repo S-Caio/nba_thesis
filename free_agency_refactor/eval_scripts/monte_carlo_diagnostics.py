@@ -224,7 +224,7 @@ def to_density(sample, bin_edges=BIN_EDGES, eps=1e-10):
 #     density = transformed_kde(sample)
 #     return density / density.sum()
 
-real_data = pd.read_csv("../../initial_code/nba_team_historical_percentiles.csv")
+real_data = pd.read_csv("../../initial_code/data/processed/nba_team_historical_percentiles.csv")
 current_data = real_data[real_data["system"] == "Current"]
 old_data = real_data[real_data["system"] == "Old"]
 

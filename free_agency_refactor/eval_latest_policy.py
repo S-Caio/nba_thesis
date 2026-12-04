@@ -162,7 +162,7 @@ if __name__ == "__main__":
 
     from scipy.stats import wasserstein_distance
 
-    nba_win_pct = pd.read_csv("../initial_code/current_system_win_pct_series.csv")
+    nba_win_pct = pd.read_csv("../initial_code/data/processed/current_system_win_pct_series.csv")
 
     # Real distribution
     real = nba_win_pct["WinPCT"].to_numpy()

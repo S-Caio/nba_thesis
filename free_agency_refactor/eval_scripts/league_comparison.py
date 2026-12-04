@@ -12,12 +12,12 @@ print(f"Hello, today is {today}")
 
 #%%
 # Loading data from leagues
-nba = clean_real_data(pd.read_csv("../../initial_code/nba_team_historical_percentiles.csv"))
+nba = clean_real_data(pd.read_csv("../../initial_code/data/processed/nba_team_historical_percentiles.csv"))
 nba.rename({"real_season" : "season"}, axis = 1, inplace=True)
 nba["GP"] = [82 if season != "2011-12" else 66 for season in nba["season"]]
 
-nhl = pd.read_csv("../../initial_code/nhl_data.csv")
-euro = pd.read_csv("../../initial_code/euroleague_data.csv")
+nhl = pd.read_csv("../../initial_code/data/processed/nhl_data.csv")
+euro = pd.read_csv("../../initial_code/data/processed/euroleague_data.csv")
 
 # Loading simulation data
 sims = pd.read_csv("../generated_data/episode_data.csv")

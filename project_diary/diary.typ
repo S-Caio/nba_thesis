@@ -1010,6 +1010,89 @@ The good news is also that I don't necessarily need to calibrate the discount ra
 
 But to be clear, it may still be possible to identify the discount rate. Specifically, with the 2011 CBA they announced the new tax policy but it only became active in 2013-14, so teams had time to prepare. In this period is where identification lies. For now though, let's keep it simple.
 
+== December 4, 2026
+
+A string of developments! I want to document them here.
+
+First, I conducted some experiments with the new, statistically-calibrated player evolution functions and the new reward function. Unfortunately, the combination of new reward and new player dynamics eliminated all incentive to tank. It seems like due to the miscalibration of the model --- it compressed the distribution way too much, if you remember --- there were few truly outstanding players in the simulation. Moreover, if I used the original, rank-based reward, tanking did come back, but to a much lesser degree, leading me to think player development was the main culprit. Now, of course it could just be that the idealised distributions I was drawing from were simply unrealistic (very likely), but the agents still did not produce that bi-modal shape that I so desire.
+
+To correct for all this, I decided to go back to modelling player evolutions. Looking over the work, I saw that actually the RAPM estimate I was using, DARKO WOWY RAPM used data from neighbouring seasons to smooth out estimates --- a clear data leakage problem! That meant I was gonna have to rework the whole pipeline again with better, uncontaminated estimates.
+
+To do this, I ended up producing my own RAPM estimates. They are pretty simple. We have to cobble together the lineups that were active in each part of a game. We create a design matrix which is basically a matrix of one-hot encoders. Home players on the floor get a +1, and away players get a -1. The target variable is home points - away points per 100 posessions (+/- for the stint). The intercept is home advantage. Players are shrunk to 0 using a ridge regression, and the weight of each observation is how many possessions that stint took place for. The regularisation parameter $lambda$ is decided with a 5-fold CV. Within a season, we ask which $lambda$ value best predicts held-out games _from the same season_, so there is no meaningful leakage between seasons like there was with DARKO WOWY RAPM. The same $lambda$ is pooled across seasons, to make it easier to model later on.
+
+There are meaningful differences between how the models perform with this new RAPM estimate. In the previous estimate the target was smoothed, so there was something a bit more predictable to target. Here, we see that single-season RAPM is a lot of noise; very little signal here. The right-side plot also shows the ranges. Observed RAPM is a lot more varied than predicted RAPM. The former goes from around -5 to 9, whereas the latter RAPM stays in a much tighter range of roughly -2 to 2. This is why we see such a tall shape. This can be seen through their respective standard deviations. For our own RAPM, we observe an SD of 2.16. The model predicts only 0.85. For the DARKO estimate, the observed SD is 1.92 and what we predict is 1.30.
+
+#figure(
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 1em,
+    image("figs/pred_vs_obs_lag1_age_darko_2026-12-04.pdf", width: 100%),
+    image("figs/pred_vs_obs_lag1_age_2026-12-04.pdf", width: 100%),
+  ),
+  caption: [Predicted vs. observed values for Darko (left) and own RAPM (right).]
+)
+
+Now, noise was already a problem with the previous models. Since WOWY RAPM was both target and predictor --- and it was quite noisy --- there was plenty of attenuation bias. This meant that star players would get pulled towards average too quickly and terrible players would also become average too quickly. @fig-star-trajectory below shows the mean RAPM of players in season $t$ projected forward for four seasons. We can see that, irrespective of which RAPM we use, the OLS models (even a beefed up version accounting for possessions) heavily underestimate star-player staying power.
+
+#figure(
+  image("figs/star_trajectory_ols_only_2026-12-04.pdf", width : 75%),
+  caption: [Top 10% of players by RAPM in season $t$, followed for four seasons, against OLS model projections.]
+)<fig-star-trajectory>
+
+
+So this required a new approach to impact estimation, one that was explicitly able to separate genuine year-to-year changes in abilities and that coming from measurement noise in RAPM. These two quantities are related, of course #footnote("And they create some problems later on. Better players play more and thus have less noise."), because measurement noise is smaller for better players. Still, the model explicitly tries to model the uncertainty related to how many possessions a player sees versus the year-to-year variation, which yields better, more calibrated results.
+
+The model I am talking about is a latent-talent (or state-space) model. It starts by saying that there is a latent impact or talent rating $theta$ that we are not privy to. We are only able to observe $theta$ obliquely through noisy measurements (here, RAPM). Real impact comes from $theta$, and RAPM has its own noise-term, moderated by possessions, associated with it. It is essentially a Kalman filter.
+
+More formally:
+$
+& theta_(t+1) = alpha + rho theta_t + beta_1 (a - 27) + beta_2 (a - 27) ^2 + w, quad w ~ cal(N)(0, tau^2) \
+& r_(t) = s theta_t + s dot u, quad u ~ cal(N)(0, sigma^2 / p_t), quad s = p_t / (p_t + k)
+$
+
+Where $a$ is age, $r$ is RAPM, $p$ is possessions, and $s$ is an adjustment factor to account for regularisation. It is important to look a little more at $s$ and to see why it is multiplied by $u$.
+
+$s = p_t / (p_t + k)$. It is an approximation of how regularisation works. High possessions overwhelm k, so the estimate stands on its own; low possessions pull it toward 0. The raw noise of the measurement $r_t$ is $cal(N)(0, sigma^2 / p_t)$, but that also gets scaled during the regularisation, which is why we need to multiply it by $s$, our estimate of the shrinkage factor. It is important to note that $s$ is an approximation assuming all players were shrunk individually. In reality the ridge shrinks players jointly, so a player's shrinkage also depends on his teammates.
+
+As a bonus of this approach, we also get distributions for rookies and incumbents that we can put into the model, which are naturally estimated. There are, of course, some problems. First, since good rookies are likely to get the most playing time, the rookie-distribution is upwardly biased, as these are the rookies it learns the most from. Something to keep in mind. There is a simulation approach to correcting this, but I am not sure how much I trust it. Moreover, the incumbent distribution has no age term, so is unrelated to age, which is patently false. That can be fixed reasonably easy though (I think).
+
+
+Now, as for the performance, the state-space model is much more effective than the OLS models at simulating the NBA many seasons forward (@fig-multiseason).
+
+#figure(
+  grid(
+    columns: (1fr, 1fr),
+    gutter: 1em,
+    image("figs/panel_a_star_trajectory_ownrapm_2026-12-04.pdf"),
+    image("figs/panel_b_attenuation_ownrapm_2026-12-04.pdf"),
+    grid.cell(colspan: 2, align: center,
+      image("figs/panel_c_sd_ratio_ownrapm_2026-12-04.pdf", width: 50%)),
+  ),
+  caption: [Simulating careers forward on our single-season RAPM.
+    (a) Players in the top 10% in season $t$: observed mean RAPM against each model's simulated path.
+    (b) Mean RAPM three seasons ahead, by decile of RAPM in season $t$.
+    (c) Spread of simulated relative to observed RAPM, 1–5 seasons ahead.],
+) <fig-multiseason>
+
+Stars decline much less rapidly in this model (@fig-multiseason (a)). Real top-10% players still sit at around 2.2 four seasons later, whereas the OLS models drag them down to 0.2--0.5. The state-space model gets them to around 1.5. There is still some underprediction of the very top stars, but it is much better than the OLS models. The same pattern holds across the whole distribution, not just at the top (@fig-multiseason (b)): the OLS lines are much flatter than the observed one, pulling good players down and bad players up, while the state-space model tracks the observed line closely.
+
+Perhaps the clearest way to show this is through persistence. The $rho$ parameter in the state-space model is 0.92, while the lag coefficient in the OLS model is only 0.40. The OLS coefficient mixes the persistence of true talent with the measurement noise in RAPM; the state-space model separates the two.
+
+The overall spread tells a subtler story (@fig-multiseason (c)). The OLS models only lose around 5% of the spread after a few seasons, because the noise they add every season puts most of it back. The problem is not so much how spread out the league is, but _who_ stays good: under the OLS models stars fade into the middle and random players get pushed out to the extremes.
+
+For reference, the state-space model doesn't help much with the old DARKO RAPM. Those measurements were already smoothed across seasons, so the assumption of fresh, independent noise each season doesn't hold, and the model ends up shrinking ratings that had already been shrunk.
+
+==== Reward function
+
+Under Claude's advice, I have also been rethinking what I use for the reward function. Instead of the logit I proposed last time, I will instead use an exponential function of win-percentage, $w^kappa$, where $w$ is a win percentage. The main advantage here is that I don't make the assumption that winning at the bottom is meaningless and winning in the middle is important, as a logistic would encode. Here, depending on whether the $kappa$ coefficient is above 1, at 1, or below 1, I can get a shape which is convex, linear, or concave, respectively. The estimation procedure itself will tell me the shape of the curve, instead of having me encode that directly.
+
+In math, I can write:
+$
+  R_i(w_i, x_i) = eta w_i^kappa + chi bold(1)[x_i <= 16]
+$
+
+So I still have the made-playoffs term $chi$, and now I have this new win-percentage term. I put $eta$ in the formula here, but really I will set $eta = 1$. This helps identifiability, as then all the other costs and rewards are identified up to this scale, meaning that a 100% win season has a value of 1.
+
 #pagebreak()
 
 
@@ -1022,10 +1105,13 @@ But to be clear, it may still be possible to identify the discount rate. Specifi
 - Change evaluation scripts to only assess calibration based on the pre-2019 NBA. Would be a fairer test.
 - Team currently have no noise in their player evaluation for drafting. I should probably add that. 
   - The paths themselves aren't all that predictable, but they get a heuristic look at how valuable players are.
-- Moreover, perhaps they should be able to see a noisy version of the mean rating of the top 5% players. What I mean by this is that teams may have a larger incentive to tank if they think a transformational player will be in the draft. 
+- Moreover, perhaps they should be able to see a noisy version of the mean rating of the top 5% draft players. What I mean by this is that teams may have a larger incentive to tank if they think a transformational player will be in the draft. 
 - Alongside the above idea, it may be possible to model draft classes as having variable mean/scale, such that we get variation fro year-to-year.
 - Heckman-adjustment model between surviving players and player evolutions --- corrects for survivorship bias.
 - Maybe teams should see not just their own player's ratings, but individual contracts, ages, and so on.
+- Move to a non-linear Kalman filter to reproduce skew in RAPM distribution
+- Incorporate BPM as a second noisy measurement of impact.
+- Incumbent distribution has no age term, but it needs to be added before wiring it in.
 
 
 == Low priority:

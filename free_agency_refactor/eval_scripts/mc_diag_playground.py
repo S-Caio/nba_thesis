@@ -8,7 +8,7 @@ from itertools import product, pairwise, combinations
 
 #%%
 sim_df = pd.read_csv("../generated_data/episode_data.csv")
-real_df = clean_real_data(pd.read_csv("../../initial_code/nba_team_historical_percentiles.csv"))
+real_df = clean_real_data(pd.read_csv("../../initial_code/data/processed/nba_team_historical_percentiles.csv"))
 
 def distance_between_seasons(seasons, df, season_name_var = "real_season", dist_func = energy_distance):
     """

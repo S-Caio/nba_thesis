@@ -16,7 +16,7 @@ from which_dist_func_utils import (clean_real_data,
 
 def main():
     sim_data = pd.read_csv("../generated_data/episode_data_old.csv")
-    real_data = pd.read_csv("../../initial_code/nba_team_historical_percentiles.csv")
+    real_data = pd.read_csv("../../initial_code/data/processed/nba_team_historical_percentiles.csv")
     real_data_cleaned = clean_real_data(real_data)
 
     today = datetime.today().strftime("%d_%m_%y")

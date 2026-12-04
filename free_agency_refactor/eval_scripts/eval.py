@@ -377,7 +377,7 @@ p_reward_decay_last
 #%%
 # Bringing in real NBA data
 
-real_data = pd.read_csv("../initial_code/nba_team_historical_percentiles.csv")
+real_data = pd.read_csv("../initial_code/data/processed/nba_team_historical_percentiles.csv")
 nba_curr_df = real_data[real_data["system"] == "Current"]
 nba_win_pct_curr = pd.DataFrame(nba_curr_df["WinPCT"])
 p_curr = (

@@ -20,9 +20,8 @@ from free_agency.utils import evolve_v5
 import pickle
 import json
 
-sys.path.insert(1, "../../initial_code/")
-from samplers.age_distribution import AgeDistribution 
-from samplers.rapm_model import NextSeasonRAPMModel
+from free_agency.useful_objects.age_distribution import AgeDistribution
+from free_agency.useful_objects.rapm_model import NextSeasonRAPMModel
 
 #%%
 # from free_agency.utils import luxury_tax
@@ -276,7 +275,7 @@ summary["noll_scully_ratio"] = summary["sd"] / (0.5 / np.sqrt(82))
 summary
 
 #%%
-real = pd.read_csv("../../initial_code/nba_team_win_percentages.csv")
+real = pd.read_csv("../../initial_code/data/processed/nba_team_win_percentages.csv")
 real["win_pct"] = [float(i.split("%")[0]) / 100 for i in real["Win %"]]
 real["win_pct"].agg(
     mean = "mean",

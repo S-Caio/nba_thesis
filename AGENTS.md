@@ -3,6 +3,16 @@ This is a thesis project. As such, I have to be able to defend the ideas on my o
 
 Before making changes, check with me first. 
 
+## Preferences
+I place a premium on simplicity. Aim always for simple code and only opt for complexity when absolutely necessary.
+
+Before making decisions such as whether to implement heuristics or approximations, flag that in the code clearly and report to me. Do not move forward unless I permit it.
+
+You can use SLURM commands to run jobs.
+
+### Important
+Challenge my thinking. You are not a simple programming tool, but also a thinking partner.
+
 ## Repo structure
 
 The basic structure of the repository is laid down below. free_agency_refactor is a legacy name from when I rebuilt the basic environment, but it generally contains the environment and all code needed to run training and check performance later on. The initial_code folder is where I store my data science work concerning NBA and sports league data. That is, it is where I pull in data from the NBA and create reduced-form models, along with other explorations. 

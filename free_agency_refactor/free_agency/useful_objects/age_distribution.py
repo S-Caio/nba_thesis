@@ -2,6 +2,7 @@ from pathlib import Path
 import json
 import numpy as np
 from scipy.stats import lognorm
+from scipy.optimize import minimize
 
 
 class AgeDistribution:

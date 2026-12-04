@@ -471,7 +471,7 @@ def bootstrap_distance(dist_df, n_boot, real_seasons, sim_seasons, funcs,
 
 if __name__ == "__main__":
     sim_data = pd.read_csv("../generated_data/episode_data.csv")
-    real_data = pd.read_csv("../../initial_code/nba_team_historical_percentiles.csv")
+    real_data = pd.read_csv("../../initial_code/data/processed/nba_team_historical_percentiles.csv")
     real_data_cleaned = clean_real_data(real_data)
 
     # real_seasons = ["2012-13" ,"2017-18", "2025-26"]
