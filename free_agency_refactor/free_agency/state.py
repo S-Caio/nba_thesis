@@ -7,7 +7,7 @@ Bundling these together makes the data flow explicit: any function that
 needs to read or mutate league data takes a LeagueState, full stop. No more
 guessing which of five parallel self.* dicts a given method touches.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import numpy as np
 from scipy import stats
 import pickle
@@ -17,11 +17,12 @@ from .constants import (LeagueConfig,
                         RATING, TEAM, AGE, CONTRACT_LEN,
                         SALARY, OFFERS, POTENTIAL, 
                         IS_ROOKIE, DRAFT_PICK_NUMBER, 
-                        BIRD_TEAM, MODEL_BEST_LINEUP)
+                        BIRD_TEAM, BELIEF, BELIEF_VAR, MODEL_BEST_LINEUP)
 
 from .useful_objects.age_distribution import AgeDistribution
 from .useful_objects.pmf_sampling import load_pmf, sample_pmf
 from .useful_objects.player_models import RFSampler
+from .useful_objects import talent_model
 from pathlib import Path
 #%%
 ### Loading samplers
@@ -34,9 +35,6 @@ SAMPLER_PATH = PROJECT_ROOT / "samplers"
 VET_AGE_PATH = f"{SAMPLER_PATH}/primitives/vet_age_distribution.json"
 ROOKIE_AGE_PATH = f"{SAMPLER_PATH}/primitives/rookie_age_distribution.json"
 
-VET_RATING_PATH = f"{SAMPLER_PATH}/primitives/wowy_rapm_kde_vets.pkl"
-RATINGS_ROOKIES_PATH = f"{SAMPLER_PATH}/primitives/wowy_rapm_kde_rookies.pkl"
-
 DRAFT_NUM_SAMP = f"{SAMPLER_PATH}/draft_number_dist.json"
 ORIGINAL_CONTRACT_LENGTH_PATH = f"{SAMPLER_PATH}/year_of_contract_collapse_dist.json"
 
@@ -44,15 +42,7 @@ ORIGINAL_CONTRACT_LENGTH_PATH = f"{SAMPLER_PATH}/year_of_contract_collapse_dist.
 age_all_samp = AgeDistribution.load(VET_AGE_PATH)
 age_rookies_samp = AgeDistribution.load(ROOKIE_AGE_PATH)
 
-# Ratings
-with open(VET_RATING_PATH, "rb") as f:
-    ratings_samp_all = pickle.load(f)
-
-with open(RATINGS_ROOKIES_PATH, "rb") as f:
-    ratings_samp_rookies = pickle.load(f)
-
-def sample_from_kde(kde_obj, n_samp):
-    return kde_obj.resample(n_samp).ravel()
+# Ratings: true talent theta and the league's belief come from useful_objects/talent_model.py
 
 # DRAFT NUMBER
 draft_num_obj = load_pmf(DRAFT_NUM_SAMP)
@@ -93,6 +83,10 @@ class LeagueState:
 
     phase: np.ndarray
 
+    # Built by rosters.rebuild_rosters in the same slot order as `teams` (players ordered by BELIEF):
+    teams_belief: dict[str, np.ndarray] = field(default_factory=dict)      # what agents observe
+    team_player_ids: dict[str, np.ndarray] = field(default_factory=dict)   # row of each slot in `players`
+
 
 def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> LeagueState:
     vet_players = _generate_players(config.n_players - 60, type = "vet")
@@ -120,7 +114,9 @@ def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> League
         players, teams, team_lineups, team_adj_rating, team_salaries, team_win_pct, team_has_history,
         team_win_pct_history, team_rating_history, team_pct_played,
         offer_player, offer_salary_idx, offer_length_idx, 
-        phase
+        phase,
+        teams_belief={agent: np.zeros(config.players_per_team) for agent in possible_agents},
+        team_player_ids={agent: -np.ones(config.players_per_team, dtype=np.int64) for agent in possible_agents},
     )
 
 
@@ -143,14 +139,15 @@ def _generate_players(n_players: int,
     zero_array = np.zeros(n_players) # Used for teams, contract_lens, salaries, and offers
     # teams = np.zeros(n_players)
     # ages = np.clip(np.round(np.random.normal(age_mean, age_std, size=n_players)), 19, 40)
+    # NOTE: ages and talent are drawn independently for veterans (as with the old rating samplers).
     if (type == "vet") | (type == "vets"):
-        ratings = sorted(sample_from_kde(ratings_samp_all, n_players), reverse=True)
         ages = age_all_samp.sample(n_players)
+        ratings, belief, belief_var = talent_model.sample_vets(n_players, np.random)
         draft_pick_number = sample_pmf(draft_num_obj, n_players)
         is_rookie = np.zeros_like(ratings)
     elif (type == "rookie") | (type == "rookies"):
-        ratings = sorted(sample_from_kde(ratings_samp_rookies, n_players), reverse=True)
         ages = age_rookies_samp.sample(n_players)
+        ratings, belief, belief_var = talent_model.sample_rookies(ages, np.random)
         if impute_draft_num_rookies:
             draft_pick_number = np.random.choice(np.arange(1, 62), size = n_players, replace = False) # Maybe replace by model that gets AGE and RAPM to deduce draft_num
         else:
@@ -169,7 +166,10 @@ def _generate_players(n_players: int,
         zero_array, # Contract lens
         zero_array, # Salaries
         zero_array, # Offers
-        zero_array # Bird team
+        zero_array, # Bird team
+        belief,
+        belief_var,
+        zero_array, # Season possessions
         ]).T
 
 def agent_to_team_id(agent: str, adjustment: bool = True) -> int:

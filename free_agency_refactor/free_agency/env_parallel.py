@@ -14,11 +14,11 @@ from pettingzoo import ParallelEnv
 from gymnasium.utils import seeding
 import pprint
 
-from .constants import LeagueConfig, N_PLAYER_COLS, HISTORY_WINDOW, CAP_HORIZON, TEAM, AGE, POTENTIAL, LINEUP_OPTIONS, RS_PHASE, FREE_AGENCY_PHASE
+from .constants import LeagueConfig, N_PLAYER_COLS, N_OBS_PLAYER_COLS, OBS_PLAYER_COLS, RATING, BELIEF, BIRD_TEAM, HISTORY_WINDOW, CAP_HORIZON, TEAM, AGE, POTENTIAL, LINEUP_OPTIONS, RS_PHASE, FREE_AGENCY_PHASE
 from .state import LeagueState, new_league_state, record_season_history, agent_to_team_id, initial_endowment
 from .contracts import submit_offer, resolve_offers, contract_update, make_action_mask, compute_cap_projection, make_free_agent_market_and_mapping, FREE_AGENT_MARKER, occlude_column, update_bird_at_the_end_of_free_agency
-from .rosters import rebuild_rosters, print_team_rosters
-from .player_lifecycle import player_update, run_rookie_draft
+from .rosters import rebuild_rosters, print_team_rosters, roster_size
+from .player_lifecycle import player_update, run_rookie_draft, accumulate_possessions, pick_retirees
 from .season_sim import generate_exact_nba_schedule
 from .season_runner import simulate_and_reward_season_parallel, run_game_simulation, update_win_records, get_and_apply_rewards, get_standings_simple
 from .lineups import decode_lineup_action, select_lineup
@@ -43,8 +43,8 @@ class FreeAgencyEnv(ParallelEnv):
         initial_endowment(self.league, self.config)
         rebuild_rosters(self.league, self.config)
         self.ages = self.calculate_ages()
-        self.n_players_z = self.players_relative_z_score()
-        self.rel_strength = self.strength_relative_z_score()
+        self.n_players_z = self.players_relative()
+        self.rel_strength = self.strength_relative()
         self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
         self.g_list = generate_exact_nba_schedule(self.config.n_teams)
         self.season = 0
@@ -68,10 +68,10 @@ class FreeAgencyEnv(ParallelEnv):
                 "action_mask" : Box(low = 0, high = 1, shape = (self.n_actions, ), dtype = np.int8),
                 "phase" : Box(low = 0, high = 1, shape = (2, ), dtype = np.int32),
                 "games_played_pct" : Box(low = 0, high = 1, shape = (1,), dtype = np.float32),
-                "free_agents" : Box(low=-1, high=np.inf,
+                "free_agents" : Box(low=-np.inf, high=np.inf,   # beliefs can be below -1 (empty slots are -1)
                                       shape=(
                                           self.config.n_free_agents,
-                                          N_PLAYER_COLS), # NPLAYER_COLS - 1 because I delete POTENTIAL from the observations.
+                                          N_OBS_PLAYER_COLS), # RATING shown as BELIEF; see observe()
                                     dtype=np.float32),
                 "my_team": Box(low=-np.inf, high=np.inf, shape=(self.config.players_per_team,), dtype=np.float32),
                 "my_team_rating" : Box(low = -np.inf, high = np.inf, shape = (1, ), dtype = np.float32),
@@ -80,14 +80,13 @@ class FreeAgencyEnv(ParallelEnv):
                 "n_players_team" : Box(low = 0, high = 10, shape = (1,), dtype = np.int8),
                 "n_players_team_relative" : Box(low = -np.inf, high = np.inf, shape = (1,), dtype = np.float32),
                 "win_pct": Box(low=0, high=1, shape=(1,), dtype=np.float32),
-                "season" : Box(low = 0, high = 1, shape=(1,), dtype = np.float32),
-                "team_salary" : Box(low = 0, high = self.config.salary_cap, shape = (1,), dtype = np.float32),
-                "standing" : Box(low=0, high=1, shape=(1,), dtype=np.float32),
+                "team_salary" : Box(low = 0, high = np.inf, shape = (1,), dtype = np.float32),          # payroll, $M
+                "standing" : Box(low=1, high=self.config.n_teams, shape=(1,), dtype=np.float32),      # rank, 1 = best
                 "has_history": Box(low=0, high=1, shape=(1,), dtype=np.float32),
                 "win_pct_history": Box(low=0, high=1, shape=(HISTORY_WINDOW,), dtype=np.float32),
                 "rating_history": Box(low=-np.inf, high=np.inf, shape=(HISTORY_WINDOW,), dtype=np.float32),
                 "history_mask": Box(low=0, high=1, shape=(HISTORY_WINDOW,), dtype=np.int8),
-                "cap_projection" : Box(low = 0, high = 1, shape = (CAP_HORIZON, ), dtype = np.float32),
+                "cap_projection" : Box(low = 0, high = np.inf, shape = (CAP_HORIZON, ), dtype = np.float32),  # $M committed
             })
 
     @functools.lru_cache(maxsize = None)
@@ -106,22 +105,34 @@ class FreeAgencyEnv(ParallelEnv):
             "phase" : self.league.phase,
             "games_played_pct" : np.array([self.league.team_pct_played[agent]], dtype = np.float32),
             # "player_market": self.league.players.astype(np.float32),
-            "free_agents" : self.free_agents.astype(np.float32),
-            "my_team": self.league.teams[agent].astype(np.float32),
-            "my_team_rating": np.array([np.sum(self.league.teams[agent])], dtype=np.float32),
+            "free_agents" : self._observed_market(agent),
+            # Agents see the league's belief about talent, never true talent (league.teams)
+            "my_team": self.league.teams_belief[agent].astype(np.float32),
+            "my_team_rating": np.array([np.sum(self.league.teams_belief[agent])], dtype=np.float32),
             "relative_team_strength" : np.array([self.rel_strength[agent]], dtype=np.float32),
             "my_team_avg_age" : np.array([self.ages[agent]]),
-            "n_players_team" : np.array([np.count_nonzero(self.league.teams[agent]).astype(np.int8)]),
+            "n_players_team" : np.array([roster_size(self.league, agent)], dtype=np.int8),
             "n_players_team_relative" : np.array([self.n_players_z[agent]], dtype=np.float32),
             "win_pct": np.array([self.league.team_win_pct[agent]], dtype=np.float32),
-            "team_salary": np.array([self.league.team_salaries[agent] / self.config.salary_cap], dtype=np.float32),
-            "standing": np.array([self.team_standing[agent] / self.config.n_teams], dtype=np.float32),
+            "team_salary": np.array([self.league.team_salaries[agent]], dtype=np.float32),
+            "standing": np.array([self.team_standing[agent]], dtype=np.float32),
             "has_history": np.array([self.league.team_has_history[agent]], dtype=np.float32),
             "win_pct_history": self.league.team_win_pct_history[agent],
             "rating_history": self.league.team_rating_history[agent],
             "history_mask": self._history_mask,
-            "cap_projection" : (compute_cap_projection(self.league, agent, CAP_HORIZON) / self.config.salary_cap).astype(np.float32)
+            "cap_projection" : compute_cap_projection(self.league, agent, CAP_HORIZON).astype(np.float32)
         }
+
+    def _observed_market(self, agent):
+        """Free-agent market as `agent` sees it: true talent (RATING) replaced by the league's belief, BIRD_TEAM
+        replaced by a 0/1 flag "I hold this player's Bird rights" (the shared policy never sees its own team id,
+        so an absolute id would mean nothing to it), and the belief / season-possession columns dropped.
+        Empty market slots stay -1."""
+        market = self.free_agents.copy()
+        filled = market[:, TEAM] != -1
+        market[filled, RATING] = market[filled, BELIEF]
+        market[filled, BIRD_TEAM] = market[filled, BIRD_TEAM] == agent_to_team_id(agent)
+        return market[:, OBS_PLAYER_COLS].astype(np.float32)
 
     def close(self):
         pass
@@ -144,8 +155,8 @@ class FreeAgencyEnv(ParallelEnv):
         rebuild_rosters(self.league, self.config)
         self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
         self.ages = self.calculate_ages()
-        self.n_players_z = self.players_relative_z_score()
-        self.rel_strength = self.strength_relative_z_score()
+        self.n_players_z = self.players_relative()
+        self.rel_strength = self.strength_relative()
         self.g_list = generate_exact_nba_schedule(self.config.n_teams)
 
         self.num_moves = 0
@@ -173,8 +184,7 @@ class FreeAgencyEnv(ParallelEnv):
         min_players = self.config.players_per_team - 1
 
         for team in self.possible_agents:
-            roster_size = np.count_nonzero(self.league.teams[team])
-            if roster_size < min_players:
+            if roster_size(self.league, team) < min_players:
                 return False
 
         return True
@@ -230,8 +240,8 @@ class FreeAgencyEnv(ParallelEnv):
         resolve_offers(self.league, self.config, self.np_random)
         self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
         self.ages = self.calculate_ages()
-        self.n_players_z = self.players_relative_z_score()
-        self.rel_strength = self.strength_relative_z_score()
+        self.n_players_z = self.players_relative()
+        self.rel_strength = self.strength_relative()
         self.league.team_pct_played = {agent : 0.0 for agent in self.possible_agents}
         self.playing_iter_counter = 0
         rebuild_rosters(self.league, self.config)
@@ -254,6 +264,7 @@ class FreeAgencyEnv(ParallelEnv):
                 select_lineup(self.league, agent, decoded_action)
 
         
+        games_before = self.games_played.copy()
         self.wins, self.games_played = run_game_simulation(
         self.league,
         self.config,
@@ -279,6 +290,9 @@ class FreeAgencyEnv(ParallelEnv):
         #         exp_wins[a] += p
         #         exp_wins[b] += (1 - p)
         #     print(f"tau={tau:.1f} | Expected best team: {exp_wins.max():.1f} W, worst team: {exp_wins.min():.1f} W, max single-game prob: {probs.max():.1%}")
+
+        # Possessions played in this chunk (they set how noisy each player's simulated RAPM is)
+        accumulate_possessions(self.league, self.games_played - games_before)
 
         self.playing_iter_counter += 1 # To track where changes to lineups were made
 
@@ -318,51 +332,39 @@ class FreeAgencyEnv(ParallelEnv):
         return ages_dict
 
     @staticmethod
-    def _relative_z(values_dict, eps=1e-8, use_std = True):
-        """
-        values_dict: {agent: scalar}
-        Returns {agent: z_score}, computed across all agents in values_dict.
-        """
-        agents = list(values_dict.keys())
-        values = np.array([values_dict[a] for a in agents], dtype=np.float32)
+    def _relative(values_dict):
+        """{agent: value} -> {agent: value minus the league mean}, in the value's own units."""
+        mean = np.mean(list(values_dict.values()))
+        return {agent: np.float32(v - mean) for agent, v in values_dict.items()}
 
-        mean, std = values.mean(), values.std()
-        if use_std:
-            z = (values - mean) / (std + eps)
-        else:
-            z = values - mean
+    def players_relative(self):
+        """Roster size minus the league mean (players)."""
+        return self._relative({agent: roster_size(self.league, agent) for agent in self.league.teams})
 
-        return {agent: np.float32(z_i) for agent, z_i in zip(agents, z)}
-
-    def players_relative_z_score(self):
-        n_players = {
-            agent: np.count_nonzero(roster)
-            for agent, roster in self.league.teams.items()
-        }
-        return self._relative_z(n_players, use_std=False)
-
-    def strength_relative_z_score(self):
-        strength = {
-            agent: np.sum(roster)
-            for agent, roster in self.league.teams.items()
-        }
-        return self._relative_z(strength)
+    def strength_relative(self):
+        """Team belief sum minus the league mean (rating units)."""
+        return self._relative({agent: np.sum(roster) for agent, roster in self.league.teams_belief.items()})
 
     def _setup_new_season(self) -> None:
         for agent in self.possible_agents:                      
             record_season_history(
                 self.league, agent,                               
                 self.league.team_win_pct[agent],                  
-                float(np.sum(self.league.teams[agent])),          
-            )                                                      
+                float(np.sum(self.league.teams_belief[agent])),   # observed (belief) team rating
+            )
 
+        # Exits are scored on the season just played, before players age and contracts run down
+        retire_idx = pick_retirees(self.league, n_to_retire=self.config.n_new_entrants_per_season)
         player_update(self.league)
         contract_update(self.league)
         rebuild_rosters(self.league, self.config)
         forfeited_picks_local = run_rookie_draft(self.league, self.config, self.parameters, self.full_draft_order,
-                        n_to_retire=self.config.n_new_entrants_per_season)
+                                                 retire_idx)
         self.forfeited_picks += forfeited_picks_local
         rebuild_rosters(self.league, self.config)
+        # Expired contracts, cuts, retirements and the draft changed who is a free agent: the first
+        # free-agency round must see the new market.
+        self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
 
         self.g_list = generate_exact_nba_schedule(self.config.n_teams)
 
@@ -372,12 +374,10 @@ class FreeAgencyEnv(ParallelEnv):
         self.wins = np.zeros_like(self.wins)
         self.games_played = np.zeros_like(self.games_played)
 
-        if self.season == self.config.n_seasons:
-            for agent in self.possible_agents:
-                self.terminations[agent] = True
-        else:
-            for agent in self.possible_agents:
-                self.terminations[agent] = False
+        # The episode end is a time limit (truncation), not a terminal state: agents don't observe the season and
+        # should act as if the league goes on, so PPO bootstraps the value of the final state.
+        for agent in self.possible_agents:
+            self.truncations[agent] = self.season == self.config.n_seasons
 
     def _compute_history_mask(self):
         filled = min(self.season, self.config.history_window)

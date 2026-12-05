@@ -2,11 +2,11 @@
 #SBATCH --partition=gpu
 #SBATCH --gpus=1
 #SBATCH --time=20:00:00
-#SBATCH --mem=32G
+#SBATCH --mem=64G
 #SBATCH --output=logs/run_training/%x_%j.log       # %x = Job Name, %j = Job ID
 #SBATCH --error=logs/run_training/%x_%j.err        # %x = Job Name, %j = Job ID
 #SBATCH --gres=gpu:1 
-#SBATCH --cpus-per-task=4
+#SBATCH --cpus-per-task=8   # 6 env runners + driver/learner
 
 # Use argument 1 if provided, otherwise default to SLURM Job Name (%x)
 EXP_NAME="${1:-$SLURM_JOB_NAME}"

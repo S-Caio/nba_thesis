@@ -1092,7 +1092,6 @@ $
 $
 
 So I still have the made-playoffs term $chi$, and now I have this new win-percentage term. I put $eta$ in the formula here, but really I will set $eta = 1$. This helps identifiability, as then all the other costs and rewards are identified up to this scale, meaning that a 100% win season has a value of 1.
-
 #pagebreak()
 
 

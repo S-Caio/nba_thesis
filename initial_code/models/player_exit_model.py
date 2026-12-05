@@ -21,15 +21,23 @@ BASE_SEASONS = 2          # seasons of training data before the first test fold
 # ---------- FEATURES ----------
 LAST_LABELLED_SEASON = 2016    # 2017 has no "next season", so its exit label is meaningless
 
-data = df.rename(columns={"WOWY RAPM": "rapm", "AGE": "age"}).copy()
+data = df.copy()
 data = data[data["season"] <= LAST_LABELLED_SEASON].copy()
 data["age_c"] = data["age"] - 27            # fixed centring constant (no leakage); keeps age / age^2 less collinear
 data["age_c2"] = data["age_c"] ** 2
+# theta = E[theta_t | own RAPM up to t] from the state-space filter: a regression calibration proxy for true
+# talent, so the model estimates P(exit | true talent). Possessions are left out on purpose: in the simulation
+# they are chosen by the agents, who could then decide exits through minutes.
+data["theta"] = data["theta_filt"]
+data["poss"] = data["possessions"] / 1000   # comparison only (thousands of possessions)
 data["is_rookie"] = data["is_rookie"].astype(int)
 data[TARGET] = data[TARGET].astype(int)
 
-FEATURES = ["rapm", "age_c", "age_c2", "collapse_years", "is_rookie"]
-data = data.dropna(subset=FEATURES + [TARGET])
+FEATURES = ["theta", "age_c", "age_c2", "collapse_years", "is_rookie"]   # same order as ExitFeatureBuilder
+# Comparison only: the own-RAPM + possessions inputs (not used in the simulation)
+FEATURE_SETS = {"theta": FEATURES,
+                "rapm+poss": ["rapm", "poss", "age_c", "age_c2", "collapse_years", "is_rookie"]}
+data = data.dropna(subset=FEATURES + FEATURE_SETS["rapm+poss"] + [TARGET])
 assert not data.duplicated(["player", "season"]).any(), "duplicate player-seasons"
 # data[data.duplicated(["player", "season"])]
 
@@ -53,17 +61,19 @@ rows = []
 for test_season in seasons[BASE_SEASONS:]:
     train = data[data["season"] < test_season]
     test = data[data["season"] == test_season]
-    Xtr, ytr = train[FEATURES], train[TARGET]
-    Xte, yte = test[FEATURES], test[TARGET]
-
-    for name, model in make_models(train).items():
-        if model is None:
-            p = np.full(len(test), ytr.mean())
-        else:
-            model.fit(Xtr, ytr)
-            p = model.predict_proba(Xte)[:, 1]
-        rows.append(pd.DataFrame({"season": test_season, "model": name,
-                                  "y": yte.values, "p": p}))
+    ytr, yte = train[TARGET], test[TARGET]
+    for set_name, feats in FEATURE_SETS.items():
+        for name, model in make_models(train).items():
+            if model is None:
+                if set_name != "theta":
+                    continue                                       # base rate does not depend on the features
+                p = np.full(len(test), ytr.mean())
+            else:
+                model.fit(train[feats], ytr)
+                p = model.predict_proba(test[feats])[:, 1]
+                name = f"{name} ({set_name})"
+            rows.append(pd.DataFrame({"season": test_season, "model": name,
+                                      "y": yte.values, "p": p}))
 
 oof = pd.concat(rows, ignore_index=True)
 
@@ -90,10 +100,10 @@ def calib_table(g, n_bins=10):
     t["lo"], t["hi"] = proportion_confint(t["k"], t["n"], method="wilson")
     return t
 
-calib = (oof[oof["model"] != "Base rate"]
+calib = (oof[oof["model"].str.endswith("(theta)")]
          .groupby("model").apply(calib_table).reset_index(level=0))
 
-(ggplot(calib, aes("mean_pred", "obs"))
+calib_plot = (ggplot(calib, aes("mean_pred", "obs"))
  + geom_abline(slope=1, intercept=0, linetype="dashed", color="grey")
  + geom_errorbar(aes(ymin="lo", ymax="hi"), width=0.01, color="grey")
  + geom_line(aes(color="model"))
@@ -103,6 +113,9 @@ calib = (oof[oof["model"] != "Base rate"]
  + labs(x="Mean predicted P(last season)", y="Observed frequency",
         title="Out-of-fold calibration (temporal CV)", size="Players")
  + theme_bw() + theme(legend_position="none", figure_size=(9, 4.5)))
+PLOT_DIR = "../results/player_exit"
+for ext in ("png", "pdf"):
+    calib_plot.save(f"{PLOT_DIR}/exit_calibration.{ext}", dpi=150, verbose=False)
 
 #%%
 import joblib
@@ -113,8 +126,9 @@ from free_agency.useful_objects.create_exit_features import ExitFeatureBuilder
 MODEL_DIR = Path("../../free_agency_refactor/free_agency/samplers/player_exit_model")
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
-raw_cols = ["WOWY RAPM", "AGE", "collapse_years", "is_rookie"]
-train_df = df[df["season"] <= 2016].dropna(subset=raw_cols + ["is_player_last_season"])
+raw_cols = ["theta", "age", "collapse_years", "is_rookie"]
+train_df = df.rename(columns={"theta_filt": "theta"})
+train_df = train_df[train_df["season"] <= 2016].dropna(subset=raw_cols + ["is_player_last_season"])
 y = train_df["is_player_last_season"].astype(int)
 
 builder = ExitFeatureBuilder()

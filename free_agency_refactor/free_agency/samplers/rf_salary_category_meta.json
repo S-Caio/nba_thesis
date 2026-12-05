@@ -1,6 +1,6 @@
 {
   "feature_cols": [
-    "rapm_lag",
+    "theta_pred",
     "age",
     "age_squared",
     "is_rookie",

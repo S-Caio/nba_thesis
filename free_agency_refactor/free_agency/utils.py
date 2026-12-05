@@ -1,15 +1,10 @@
 import numpy as np
 import pandas as pd
 import joblib
-from .useful_objects.rapm_model import NextSeasonRAPMModel
 from .constants import RATING, AGE, CONTRACT_LEN, IS_ROOKIE
 import os
 from pathlib import Path
 
-
-# sys.path.append("../free_agency_refactor/free_agency/samplers")
-_MODEL_DIR = Path(__file__).resolve().parent / "samplers" / "next_season_rapm_model"
-rapm_model = NextSeasonRAPMModel.load(_MODEL_DIR)
 
 
 
@@ -19,9 +14,11 @@ _exit_builder = joblib.load(_EXIT_DIR / "exit_feature_builder.joblib")
 
 
 def exit_risk(players: np.ndarray) -> np.ndarray:
-    """P(this is the player's last NBA season), one value per row of state.players."""
+    """P(this is the player's last NBA season), one value per row of state.players.
+    Uses TRUE talent theta: the model was fit on filtered theta as a regression-calibration proxy, so it
+    estimates P(exit | true talent)."""
     raw = pd.DataFrame({
-        "WOWY RAPM": players[:, RATING],
+        "theta": players[:, RATING],
         "AGE": players[:, AGE],
         "collapse_years": players[:, CONTRACT_LEN],
         "is_rookie": players[:, IS_ROOKIE].astype(int),
@@ -51,25 +48,16 @@ def evolve_v4(rating, age, potential, kappa=0.35, sigma=0.14, df=4):
     x_new = x + kappa * (target - x) + np.random.standard_normal() * sigma
     return np.exp(x_new)
 
-def make_df_for_evolve(X):
-    X_df = pd.DataFrame(X, columns = ["rapm_lag", "age_next", "draft_position"])
-    return X_df
-
-def evolve_v5(X):
-    X_df = make_df_for_evolve(X)
-    ratings = rapm_model.sample(X_df)
-    return ratings
-
 def age_curve(age):
     if age < 27:
         return 2.0 * np.exp(-0.03 * (27 - age))
     return 2.0 * np.exp(-0.03 * (age - 27))
 
-def reward_func(position, made_playoffs, playoff_bonus, kappa):
-    position_reward = np.exp(-kappa * (position- 1))
-    # win_reward = 1.0 / (1.0 + np.exp(-kappa * (win_pct - 0.5)))
+def reward_func(win_pct, made_playoffs, playoff_bonus, kappa):
+    # position_reward = np.exp(-kappa * (position- 1))
+    win_reward = win_pct ** kappa
     playoff_reward = playoff_bonus if made_playoffs else 0.0
-    return position_reward + playoff_reward 
+    return win_reward + playoff_reward 
 
 # def luxury_tax(salary, luxury_tax_threshold, parameters):
 #     # Need to add repeater tax levels

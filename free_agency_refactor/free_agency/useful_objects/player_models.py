@@ -30,8 +30,10 @@ def build_raw_matrix(prep, rating, age, draft_number, is_rookie, year_of_contrac
     n = len(rating)
 
     cols = {
-        # Rookies have no NBA history, so rapm_lag was 0 in training
-        "rapm_lag": np.where(is_rookie == 1, 0.0, rating),
+        # rating = latent talent theta. Rookies have no NBA history, so in training their theta_pred was the
+        # rookie prior mean (it does not depend on their true talent, only on age)
+        "theta_pred": np.where(is_rookie == 1,
+                               prep["rookie_prior"]["a0"] + prep["rookie_prior"]["a1"] * (age - 22), rating),
         "age": age,
         "is_rookie": is_rookie,
         "missing_lag_vet": np.zeros(n) if missing_lag_vet is None else np.asarray(missing_lag_vet, float),
@@ -62,7 +64,7 @@ def prepare_features(X_raw, prep, scale=False):
 
     undrafted = (c["draft_number"] == prep["undrafted_draft_number"]).astype(float)
     feats = {
-        "rapm_lag": c["rapm_lag"],
+        "theta_pred": c["theta_pred"],
         "age": c["age"],
         "age_squared": c["age"] ** 2,
         "is_rookie": c["is_rookie"],

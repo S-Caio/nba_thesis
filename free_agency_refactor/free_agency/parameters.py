@@ -4,8 +4,8 @@ import numpy as np
 @dataclass
 class ParameterHolder:
     # Reward parameters
-    # kappa_wins: float = 8.0 # Use this when reward is win-pct based
-    kappa_wins: float = 0.15 # Use this when reward is rank-based
+    kappa_wins: float = 4 # Use this when reward is win-pct based
+    # kappa_wins: float = 0.15 # Use this when reward is rank-based
     playoff_bonus: float = 1
     # Tax parameters
     tax_multiplier: float = 0.015
@@ -13,10 +13,10 @@ class ParameterHolder:
 
 
 def draw_new_parameters(seed = None):
-    rng = np.random.default_rng(seed) if seed else np.random.default_rng(18)
+    rng = np.random.default_rng(seed)   # seed=None -> fresh draw every call
 
-    kappa_wins = rng.lognormal(mean=np.log(8.0), sigma=0.5)
-    playoff_bonus = rng.uniform(0.0, 10)
+    kappa_wins = rng.lognormal(mean=np.log(1.0), sigma=1.0)
+    playoff_bonus = rng.uniform(0.0, 3.0)
 
     tax_multiplier = rng.beta(1.5, 80)
     # tax_exponent = rng.exponential(1)

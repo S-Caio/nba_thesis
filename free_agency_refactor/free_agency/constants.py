@@ -22,10 +22,24 @@ SALARY = 6
 OFFERS = 7
 POTENTIAL = 10000
 BIRD_TEAM = 8
+# RATING is TRUE talent theta (state-space model, useful_objects/talent_model.py). Agents never see it: they see
+# BELIEF, the league's Kalman estimate of theta from simulated RAPM, and its variance BELIEF_VAR.
+BELIEF = 9
+BELIEF_VAR = 10
+SEASON_POSS = 11     # possessions played so far this season (sets how noisy this season's RAPM is)
 
 # ALWAYS REMEMBER TO UPDATE IF 
-COLS = [RATING, AGE, DRAFT_PICK_NUMBER, IS_ROOKIE, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM]
+COLS = [RATING, AGE, DRAFT_PICK_NUMBER, IS_ROOKIE, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM,
+        BELIEF, BELIEF_VAR, SEASON_POSS]
 N_PLAYER_COLS = len(COLS)
+# Columns of a player row the agents observe (free-agent market): RATING is replaced by BELIEF there, and the
+# BELIEF / SEASON_POSS columns themselves are dropped.
+OBS_PLAYER_COLS = [c for c in COLS if c not in (BELIEF, SEASON_POSS)]
+N_OBS_PLAYER_COLS = len(OBS_PLAYER_COLS)
+
+# Possessions a team plays per game. HEURISTIC: about 93 in our own play-by-play count (2006-18); a 38-minute
+# starter then plays about 6,000 possessions a season, in line with the data.
+POSS_PER_TEAM_GAME = 93
 
 
 HISTORY_WINDOW = 3

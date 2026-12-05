@@ -8,11 +8,15 @@ import pandas as pd
 from statsmodels.miscmodels.ordinal_model import OrderedModel
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
+from xgboost import XGBClassifier
 
 from free_agency.useful_objects.player_models import prepare_features
 from free_agency.useful_objects.pmf_sampling import load_pmf, sample_pmf
 
 fit_df = pd.read_csv("../data/processed/contract_data_merged_cleaned.csv")
+# Talent input: theta_pred = E[theta_s | own RAPM up to s-1] from the state-space filter, a regression
+# calibration proxy for true talent (see processing/build_contract_table.py). rapm_lag / poss_lag in the table
+# are not used: raw RAPM is attenuated, and possessions are chosen by the agents in the simulation.
 
 #%% Feature engineering (unchanged)
 fit_df["age_squared"] = fit_df["age"] ** 2
@@ -52,11 +56,11 @@ level_labels = [f"{lv}y" for lv in levels] if TARGET == "collapse_years" else [s
 
 EXTRA_FEATURES = {"collapse_years": [], "salary_category": ["collapse_years"]}[TARGET]
 DESIGN_COLS = [
-    "rapm_lag", "age", "age_squared", "is_rookie", "missing_lag_vet", "new_CBA",
+    "theta_pred", "age", "age_squared", "is_rookie", "missing_lag_vet", "new_CBA",
     "year_of_contract_collapse", "draft_number", "draft_number_squared",
     "undrafted", "is_rookie_undrafted",
 ] + EXTRA_FEATURES
-CONTINUOUS_COLUMNS = ["rapm_lag", "age", "age_squared", "year_of_contract_collapse",
+CONTINUOUS_COLUMNS = ["theta_pred", "age", "age_squared", "year_of_contract_collapse",
                       "draft_number", "draft_number_squared"] + EXTRA_FEATURES
 print(f"Target: {TARGET} | levels (low -> high): {[str(l) for l in levels]} | {len(DESIGN_COLS)} features")
 
@@ -279,6 +283,22 @@ def make_tuned(name, fit_predict, grid, tune_fit_predict=None):
     return predict
 
 
+# ---- XGBoost ----
+XGB_PARAMS = dict(n_estimators=300, max_depth=3, learning_rate=0.05, subsample=0.8, colsample_bytree=0.8,
+                  tree_method="hist", n_jobs=8, random_state=0)
+TUNE_GRID_XGB = {"max_depth": [2, 3, 4], "n_estimators": [200, 500]}
+
+
+def xgb_fit_predict(train, test, **params):
+    Xtr, Xte = _prep(train, test, scale=False)                   # trees don't need scaling
+    codes = train["y"].cat.codes.to_numpy()
+    classes = np.unique(codes)                                     # XGBoost needs labels 0..k-1: remap
+    clf = XGBClassifier(**{**XGB_PARAMS, **params})
+    clf.fit(Xtr, np.searchsorted(classes, codes))
+    return _align(clf.predict_proba(Xte), classes)
+
+
+predict_xgb_tuned = make_tuned("xgboost_tuned", xgb_fit_predict, TUNE_GRID_XGB)
 predict_rf_tuned = make_tuned("random_forest_tuned", rf_fit_predict, TUNE_GRID_RF,
                               lambda tr, va, **p: rf_fit_predict(tr, va, trees=TUNE_TREES, **p))
 predict_multinomial_tuned = make_tuned("multinomial_logit_tuned", multinomial_fit_predict, TUNE_GRID_LOGIT)
@@ -292,6 +312,8 @@ MODELS = {
     "ordered_logit_tuned": predict_ordered_tuned,
     "multinomial_logit_tuned": predict_multinomial_tuned,
     "random_forest_tuned": predict_rf_tuned,
+    "xgboost": xgb_fit_predict,
+    "xgboost_tuned": predict_xgb_tuned,
     "baseline": predict_baseline,
 }
 
@@ -419,7 +441,8 @@ rel_plot = (
     + theme_bw()
     + theme(figure_size=(11, 7))
 )
-rel_plot.save(os.path.join(PLOT_DIR, "calibration_reliability.png"), dpi=150, verbose=False)
+for ext in ("png", "pdf"):
+    rel_plot.save(os.path.join(PLOT_DIR, f"calibration_reliability.{ext}"), dpi=150, verbose=False)
 
 # 2) Predicted vs observed frequency by season, one panel per level
 by_season = (cal.groupby(["model", "season", "level"], observed=True)
@@ -437,7 +460,8 @@ season_plot = (
     + theme_bw()
     + theme(figure_size=(11, 7))
 )
-season_plot.save(os.path.join(PLOT_DIR, "calibration_by_season.png"), dpi=150, verbose=False)
+for ext in ("png", "pdf"):
+    season_plot.save(os.path.join(PLOT_DIR, f"calibration_by_season.{ext}"), dpi=150, verbose=False)
 
 #%% Optional: RF feature importances on the full data
 # rf = RandomForestClassifier(n_estimators=500, min_samples_leaf=10, n_jobs=-1, random_state=0)
@@ -526,7 +550,9 @@ pairs = [("random_forest", "ordered_logit"),
          # tuned vs tuned
          ("random_forest_tuned", "ordered_logit_tuned"),
          ("random_forest_tuned", "multinomial_logit_tuned"),
-         ("ordered_logit_tuned", "multinomial_logit_tuned")]
+         ("ordered_logit_tuned", "multinomial_logit_tuned"),
+         ("xgboost", "random_forest"),
+         ("xgboost_tuned", "random_forest_tuned")]
 diff_rows = []
 for a, b in pairs:
     for m in ["logloss", "rps", "mae"]:
@@ -594,13 +620,15 @@ UNDRAFTED_DRAFT_NUMBER = 61      # draft_number == 61 means undrafted (as in the
 NEW_CBA_SEASON = 2016            # new_CBA = season >= 2016 (as in the feature engineering)
 
 # Draft-number and year-of-contract PMFs are fitted in fit_primitives.py; used here only for the demo.
+with open("../data/processed/state_space_params.json") as f:
+    SSP = json.load(f)
 DRAFT_PATH = os.path.join(SAMPLER_DIR, "draft_number_dist.json")
 YOC_PATH = os.path.join(SAMPLER_DIR, "year_of_contract_collapse_dist.json")
 
 # ---- Preprocessing parameters (so unseen data is processed exactly like the training data) ----
 # Raw input columns, in the order your numpy array must have them. Everything else
 # (age_squared, draft_number_squared, undrafted, is_rookie_undrafted, new_CBA) is derived.
-RAW_COLS = ["rapm_lag", "age", "is_rookie", "missing_lag_vet", "season",
+RAW_COLS = ["theta_pred", "age", "is_rookie", "missing_lag_vet", "season",
             "year_of_contract_collapse", "draft_number"] + EXTRA_FEATURES
 cont_full = fit_df[CONTINUOUS_COLUMNS].astype(float)
 prep = {
@@ -612,6 +640,8 @@ prep = {
     "std": cont_full.std().to_dict(),                 # in _prep) for the logit models
     "new_cba_season": NEW_CBA_SEASON,
     "undrafted_draft_number": UNDRAFTED_DRAFT_NUMBER,
+    # Rookies (no NBA history) had theta_pred = rookie prior mean a0 + a1*(age-22) in training
+    "rookie_prior": {k: SSP[k] for k in ("a0", "a1")},
 }
 PREP_PATH = os.path.join(SAMPLER_DIR, f"preprocessing_{TARGET}.json")
 with open(PREP_PATH, "w") as f:
@@ -630,12 +660,12 @@ np.testing.assert_allclose(prepare_features(X_raw_train, prep, scale=True)[:, ke
 print("prepare_features reproduces the training design matrix (scaled and unscaled).")
 
 # ---- Example: build a numpy array of unseen rows and get probabilities from the saved forest ----
-# rapm_lag / age come from your existing samplers (placeholders drawn from fit_df here); they just
-# need the same definition and units as fit_df["rapm_lag"] / fit_df["age"].
+# theta_pred / age come from the simulation (placeholders drawn from fit_df here); they just
+# need the same definition and units as fit_df["theta_pred"] / fit_df["age"].
 rng = np.random.default_rng(0)
 n_demo = 5
 demo_cols = {
-    "rapm_lag": rng.choice(fit_df["rapm_lag"], n_demo),                  # <- your rapm_lag sampler
+    "theta_pred": rng.choice(fit_df["theta_pred"], n_demo),              # <- latent talent theta
     "age": rng.choice(fit_df["age"], n_demo),                            # <- your age sampler
     "is_rookie": np.zeros(n_demo),
     "missing_lag_vet": np.zeros(n_demo),

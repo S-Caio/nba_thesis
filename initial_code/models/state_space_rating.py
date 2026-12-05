@@ -119,11 +119,14 @@ def unpack(x, names):
     return p
 
 
-def kalman(p, d, keep=False):
-    """Log-likelihood. With keep=True also returns per-observation one-step diagnostics."""
+def kalman(p, d, keep=False, grid=False):
+    """Log-likelihood. With keep=True also returns per-observation one-step diagnostics. With grid=True also
+    returns (T, N) arrays of predicted and filtered talent for every season after entry, including seasons a
+    player missed (there filtered = predicted)."""
     N, T = d["N"], d["T"]
     a, P = np.zeros(N), np.zeros(N)
     ll, rows = 0.0, []
+    G = {k: np.full((T, N), np.nan) for k in ("theta_pred", "P_pred", "theta_filt", "P_filt")}
     for t in range(T):
         age = d["age"][t]
         old = d["first_t"] < t
@@ -136,6 +139,9 @@ def kalman(p, d, keep=False):
         a[rk] = p["a0"] + p["a1"] * (age[rk] - 22) + p["d1"] * pick + p["d2"] * pick ** 2
         P[rk] = p["Pr"]
         a[vt], P[vt] = p["mv"], p["Pv"]
+        entered = d["first_t"] <= t
+        if grid:
+            G["theta_pred"][t, entered], G["P_pred"][t, entered] = a[entered], P[entered]
 
         obs = ~np.isnan(d["y"][t])
         poss = d["poss"][t, obs]
@@ -152,10 +158,14 @@ def kalman(p, d, keep=False):
         K = P[obs] * s / F
         a[obs] = a[obs] + K * v
         P[obs] = P[obs] - K * s * P[obs]
+        if grid:
+            G["theta_filt"][t, entered], G["P_filt"][t, entered] = a[entered], P[entered]
 
         if keep:
             rows[-1]["filt_theta"] = a[obs]
             rows[-1]["filt_var"] = P[obs]
+    if grid:
+        return ll, G
     if keep:
         out = pd.concat(rows, ignore_index=True)
         out["z"] = (out["y"] - out["pred_y"]) / np.sqrt(out["F"])
@@ -254,6 +264,49 @@ lr = 2 * (main["loglik"] - rw["loglik"])
 print(f"\nLR test rho = 1: stat = {lr:.2f}, p = {stats.chi2.sf(lr, 1):.4g}  (random-walk loglik {rw['loglik']:.1f})")
 P_ = main["p"]
 print(f"k = {P_['k']:.0f} (ridge lambda = 2000),  sigma2 = {P_['sigma2']:.0f} (stint residual var ~ 8800)")
+
+
+#%%
+# ================= 2b. EXPORT: filtered talent for the contract and exit models =================
+# theta_pred = E[theta_t | RAPM up to t-1] (belief entering season t), theta_filt = E[theta_t | RAPM up to t].
+# Used as REGRESSION CALIBRATION proxies for true talent (Carroll et al., Measurement Error in Nonlinear Models,
+# ch. 4): the posterior mean has Berkson error, which does not attenuate a linear model (approximately so for
+# logit / trees). FILTERED, never smoothed: whether later seasons exist depends on the exit / contract outcome,
+# which would make the error differential. Parameters: naive main fit, estimated on the full sample.
+# One extra season (no data) is appended so that contracts in 2018-19 get theta_pred from 2017-18.
+import json
+
+SEASONS_EXT = SEASONS + ["2018-19"]
+D_ext = make_arrays(df, len(SEASONS_EXT))
+_, G = kalman(P_, D_ext, grid=True)
+t_idx, i_idx = np.nonzero(~np.isnan(G["theta_pred"]))
+theta_grid = pd.DataFrame({"player_id": D_ext["players"][i_idx], "season": np.array(SEASONS_EXT)[t_idx],
+                           "age": D_ext["age"][t_idx, i_idx], "observed": ~np.isnan(D_ext["y"][t_idx, i_idx]),
+                           **{k: v[t_idx, i_idx] for k, v in G.items()}})
+theta_grid.to_csv("../data/processed/theta_filtered.csv", index=False)
+# P0: typical uncertainty about an established veteran = median filtered variance in observed seasons from the
+# 3rd season after entry on. The simulation uses it to give its initial veterans a belief as if the league had
+# watched them for years (HEURISTIC: avoids starting with no information about anyone).
+years_in = theta_grid.groupby("player_id").cumcount()
+P0 = float(theta_grid.loc[theta_grid["observed"] & (years_in >= 2), "P_filt"].median())
+print(f"P0 (median filtered variance, observed seasons 3+ after entry) = {P0:.3f}")
+with open("../data/processed/state_space_params.json", "w") as f:
+    json.dump({**{k: float(v) for k, v in P_.items()}, "P0_vet_belief": P0}, f, indent=2)
+print(f"Saved theta_filtered.csv ({len(theta_grid)} player-seasons) and state_space_params.json")
+
+# Checks: the grid matches the one-step diagnostics on observed seasons; missed seasons follow the transition
+_, inn_chk = kalman(P_, D, keep=True)
+chk = theta_grid.merge(inn_chk.assign(player_id=D["players"][inn_chk["i"]],
+                                      season=np.array(SEASONS)[inn_chk["t"]]), on=["player_id", "season"])
+assert len(chk) == len(df)
+np.testing.assert_allclose(chk["theta_pred"], chk["pred_theta"])
+np.testing.assert_allclose(chk["theta_filt"], chk["filt_theta"])
+g = theta_grid.sort_values(["player_id", "season"])
+prev = g.groupby("player_id")["theta_filt"].shift()
+step = prev.notna()
+np.testing.assert_allclose(g.loc[step, "theta_pred"],
+                           P_["c"] + P_["rho"] * prev[step] + age_drift(P_, g.loc[step, "age"].to_numpy()))
+print("theta grid checks passed")
 
 
 #%%

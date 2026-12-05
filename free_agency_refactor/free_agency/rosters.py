@@ -5,8 +5,14 @@ occupancy. Nothing here decides *who* gets signed -- that's contracts.py.
 """
 import numpy as np
 
-from .constants import LeagueConfig, RATING, TEAM, SALARY
+from .constants import LeagueConfig, RATING, TEAM, SALARY, BELIEF
 from .state import LeagueState
+
+
+def roster_size(state: LeagueState, agent: str) -> int:
+    """Number of players signed by `agent`. Occupancy always comes from the TEAM column
+    of `players` (team ids are 1-indexed), never from rating values: ratings can be 0 or negative."""
+    return int(np.count_nonzero(state.players[:, TEAM] == int(agent.split("_")[1]) + 1))
 
 
 def get_team_counts(state: LeagueState, config: LeagueConfig) -> dict[str, int]:
@@ -18,24 +24,26 @@ def get_team_counts(state: LeagueState, config: LeagueConfig) -> dict[str, int]:
 
 
 def rebuild_rosters(state: LeagueState, config: LeagueConfig) -> None:
-    """Recompute `teams` and `team_salaries` from scratch based on each
+    """Recompute the roster views and `team_salaries` from scratch based on each
     player's TEAM ownership marker. Call this after any bulk player-array
-    mutation (aging, retirement, rookie draft) to keep views in sync."""
-    state.teams = {agent: np.zeros(config.players_per_team) for agent in state.teams}
-    state.team_salaries = {agent: 0.0 for agent in state.team_salaries}
+    mutation (aging, retirement, rookie draft) to keep views in sync.
 
-    for player in state.players:
-        team_marker = int(player[TEAM])
-        if team_marker <= 0:
-            continue
-        agent = f"team_{team_marker - 1}"
-        team_vector = state.teams[agent]
-        empty_slots = np.where(team_vector == 0.0)[0]
-        if len(empty_slots) > 0:
-            state.teams[agent][empty_slots[0]] = player[RATING]
-            state.team_salaries[agent] += player[SALARY]
-
-    state.teams = {agent : np.sort(team_vec)[::-1] for agent, team_vec in state.teams.items()} # Sort by best player order
+    Each team's players are ordered by BELIEF (best first): coaches hand out minutes
+    (the lineup weights, applied by slot) by how good they believe players are. Three
+    views share that slot order: `teams` (true talent, used to play games),
+    `teams_belief` (what agents observe) and `team_player_ids` (rows in `players`)."""
+    n = config.players_per_team
+    for agent in state.teams:
+        rows = np.flatnonzero(state.players[:, TEAM] == int(agent.split("_")[1]) + 1)[:n]
+        rows = rows[np.argsort(-state.players[rows, BELIEF], kind="stable")]
+        k = len(rows)
+        state.teams[agent] = np.zeros(n)
+        state.teams[agent][:k] = state.players[rows, RATING]
+        state.teams_belief[agent] = np.zeros(n)
+        state.teams_belief[agent][:k] = state.players[rows, BELIEF]
+        state.team_player_ids[agent] = -np.ones(n, dtype=np.int64)
+        state.team_player_ids[agent][:k] = rows
+        state.team_salaries[agent] = float(state.players[rows, SALARY].sum())
 
 
 def print_team_rosters(state: LeagueState, config: LeagueConfig,
@@ -46,7 +54,7 @@ def print_team_rosters(state: LeagueState, config: LeagueConfig,
 
     for agent, team_vector in state.teams.items():
         real_name = agent_name_mapping[agent]
-        active_players = team_vector[team_vector > 0.0]
+        active_players = team_vector[:roster_size(state, agent)]   # filled slots come first
         total_strength = np.sum(team_vector)
 
         if len(active_players) > 0:

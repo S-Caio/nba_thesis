@@ -40,11 +40,22 @@ class StandingEntry:
     made_playoffs: bool
 
 
+def effective_lineup(lineup, filled):
+    """Lineup weights over the filled roster slots only.
+    HEURISTIC: an empty roster slot's minutes go to the players on the roster, in proportion to their
+    slot's weight (the lineup is renormalized over filled slots), instead of an empty slot playing as a
+    rating-0 player."""
+    w = np.where(filled, lineup, 0.0)
+    total = w.sum()
+    return w / total if total > 0 else w
+
+
 def calc_adj_team_ratings(state, config, lineup_dict):
     adj_team_ratings = {}
     for agent_id in range(config.n_teams):
         agent = f"team_{agent_id}"
-        adj_team_ratings[agent] = state.teams[agent].dot(lineup_dict[agent])
+        weights = effective_lineup(lineup_dict[agent], state.team_player_ids[agent] >= 0)
+        adj_team_ratings[agent] = state.teams[agent].dot(weights)
 
     return adj_team_ratings
 
@@ -72,15 +83,11 @@ def update_win_records(state: LeagueState, wins, games_played) -> None:
 
 
 def get_standings_simple(win_pct_dict):
-    rankings = {
-        team: rank
-        for rank, (team, pct) in enumerate(
-            sorted(win_pct_dict.items(), key=lambda x: x[1], reverse=True),
-            start=1
-        )
-    }
-
-    return rankings
+    """Rank 1 = best win pct. Ties are broken at random, so no team index is favoured."""
+    teams = list(win_pct_dict.keys())
+    pcts = np.array([win_pct_dict[t] for t in teams])
+    order = np.lexsort((np.random.random(len(teams)), -pcts))
+    return {teams[i]: rank for rank, i in enumerate(order, start=1)}
 
 
 # --- 3. Standings / rewards / draft order (pure, testable) ---------------
@@ -89,11 +96,12 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
     """
     Pure function: given each team's win total and a lottery result
     (seed -> pick number), returns the full ranked standings with rewards
-    and next season's draft position already computed. Takes no state,
-    does no I/O, and is deterministic given its inputs -- the ideal
-    target for unit tests.
+    and next season's draft position already computed. Deterministic
+    given its inputs, except that ties in wins are broken at random.
     """
-    ranked_teams = sorted(enumerate(wins), key=lambda item: item[1], reverse=True)
+    # Most wins first; ties broken at random, so no team index is favoured
+    order = np.lexsort((np.random.random(len(wins)), -np.asarray(wins)))
+    ranked_teams = [(int(i), wins[i]) for i in order]
     standings = []
     standings_dict = {}
 
@@ -106,7 +114,7 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
         # print(f"TEAM SALARY for team {agent_name} and idx{team_idx} IS {salary}")
         
 
-        reward_val = reward_func(position, made_playoffs, playoff_bonus = parameters.playoff_bonus, kappa = parameters.kappa_wins)
+        reward_val = reward_func(win_pct, made_playoffs, playoff_bonus = parameters.playoff_bonus, kappa = parameters.kappa_wins)
         tax_val = luxury_tax(salary, config.luxury_tax_threshold, parameters)
         if made_playoffs:
             # reward_val += parameters.playoff_bonus # Already handled in reward_func
@@ -116,7 +124,6 @@ def build_standings(wins, order_dict: dict[int, int], parameters: ParameterHolde
             draft_position = order_dict[draft_seed]
             # reward_val = reward_func(draft_position, k=0.4)
 
-        print(f"Team {team_idx} with win total {total_wins} and position {position} had a win percentage of {win_pct} and salary of {salary}, yielding a reward of {reward_val} and tax val of {tax_val}, w/ net utility {reward_val - tax_val}")
 
         entry = StandingEntry(
             agent_name=agent_name,

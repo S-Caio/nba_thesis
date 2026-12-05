@@ -9,8 +9,9 @@ No PettingZoo env required.
 """
 import numpy as np
 
-from .constants import LeagueConfig, RATING, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM, RS_PHASE, FREE_AGENCY_PHASE
+from .constants import LeagueConfig, RATING, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM, BELIEF, RS_PHASE, FREE_AGENCY_PHASE
 from .state import LeagueState, agent_to_team_id
+from .rosters import roster_size
 
 
 # Constants for action decoding
@@ -44,7 +45,6 @@ def decode_flat_action(action_idx: int, config: LeagueConfig) -> tuple[int, int,
 
 
 def make_action_mask_free_agency(state, config, team, free_agent_market):
-    team_vec = state.teams[team]
     salary = state.team_salaries[team]
     team_id = agent_to_team_id(team)
 
@@ -64,7 +64,7 @@ def make_action_mask_free_agency(state, config, team, free_agent_market):
     ) 
 
     # Check to see if signing the player doesn't take the team above the maximum number of players
-    num_players = len(team_vec[team_vec > 0.0])
+    num_players = roster_size(state, team)
     if num_players + 1 <= config.players_per_team:
         num_players_mask = np.ones_like(salary_mask)
     else:
@@ -137,14 +137,10 @@ def handle_signing(state: LeagueState, config: LeagueConfig, agent: str, action)
     # if state.team_salaries[agent] + offered_salary > config.salary_cap:
     #     return  # would break the cap
 
-    team_vector = state.teams[agent]
-    empty_slots = np.where(team_vector == 0.0)[0]
-    if len(empty_slots) == 0:
+    if roster_size(state, agent) >= config.players_per_team:
         return  # roster full
 
-    # --- EXECUTE SIGNING ---
-    first_empty_slot = empty_slots[0]
-    state.teams[agent][first_empty_slot] = state.players[player_id, RATING]
+    # --- EXECUTE SIGNING --- (roster views are refreshed by rosters.rebuild_rosters)
     state.team_salaries[agent] += offered_salary
 
     agent_numeric_idx = int(agent.split("_")[1])
@@ -153,33 +149,24 @@ def handle_signing(state: LeagueState, config: LeagueConfig, agent: str, action)
     state.players[player_id, SALARY] = offered_salary
 
 
-def make_free_agent_mapping(league, config):
-    """
-    Maps from free agent ids to the player matrix id
-    """
-    mapping = np.full(config.n_free_agents, -1, dtype=np.int32)
-
-    player_ids = np.flatnonzero(
-        league.players[:, TEAM] == FREE_AGENT_MARKER
-    )
-
-    n = min(len(player_ids), config.n_free_agents)
-    mapping[:n] = player_ids[:n]
-
-    return mapping
-
-
 def make_free_agent_market_and_mapping(league, config):
-    n_free_agent = config.n_players - ((config.players_per_team // 2) * config.n_teams)
-    free_agent_market = -np.ones((n_free_agent, league.players.shape[1]))
+    """The free-agent market (rows of `players`, best BELIEF first; empty slots are -1) and the mapping
+    market slot -> row of `players` (-1 for empty slots). Both come from the same ordered id list.
 
-    free_agent_idx = league.players[:, TEAM] == FREE_AGENT_MARKER
-    fr = league.players[free_agent_idx, :]
+    Ordered by BELIEF, never by true RATING: the slot order is visible to agents. The random permutation
+    breaks ties at random: rookies' belief is the age-only prior, so same-age rookies tie, and `players`
+    starts sorted by true RATING, so a stable sort alone would order tied rookies by true talent.
+    If there are more free agents than slots, the lowest-belief ones are left out."""
+    ids = np.flatnonzero(league.players[:, TEAM] == FREE_AGENT_MARKER)
+    ids = np.random.permutation(ids)
+    ids = ids[np.argsort(-league.players[ids, BELIEF], kind="stable")][:config.n_free_agents]
 
-    n_to_copy = min(len(fr), n_free_agent)
-    free_agent_market[:n_to_copy, :] = fr[:n_to_copy, :]
+    free_agent_market = -np.ones((config.n_free_agents, league.players.shape[1]))
+    free_agent_market[:len(ids)] = league.players[ids]
+    mapping = np.full(config.n_free_agents, -1, dtype=np.int32)
+    mapping[:len(ids)] = ids
 
-    return free_agent_market, make_free_agent_mapping(league, config)
+    return free_agent_market, mapping
 
 
 def occlude_column(market: np.ndarray, col_idx: int) -> np.ndarray:
@@ -224,7 +211,7 @@ def submit_offer(state, config, agent, action, free_agent_mapping) -> bool:
         return _reject(config, f"{ctx}: breaks cap (payroll={payroll}, offer={offered_salary}, "
                                f"min={is_min_contract}, bird={has_bird})")
 
-    if not np.any(state.teams[agent] == 0.0):
+    if roster_size(state, agent) >= config.players_per_team:
         return _reject(config, f"{ctx}: roster full")
 
     team_idx = int(agent.split("_")[1])
@@ -266,12 +253,10 @@ def resolve_offers(state: LeagueState, config: LeagueConfig, rng: np.random.Gene
         team_idx = int(team_idxs[i])
         agent = f"team_{team_idx}"
 
-        empty_slots = np.where(state.teams[agent] == 0.0)[0]
-        if len(empty_slots) == 0:
+        if roster_size(state, agent) >= config.players_per_team:
             continue  # defensive: shouldn't happen, checked at submission
 
-        first_empty_slot = empty_slots[0]
-        state.teams[agent][first_empty_slot] = state.players[pid, RATING]
+        # Roster views (state.teams etc.) are refreshed by rosters.rebuild_rosters after this call
         state.team_salaries[agent] += salaries[i]
 
         state.players[pid, TEAM] = team_idx + 1

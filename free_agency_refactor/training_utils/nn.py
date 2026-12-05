@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -7,173 +8,158 @@ from ray.rllib.core.rl_module.torch import TorchRLModule
 from ray.rllib.utils.annotations import override
 from ray.rllib.utils.torch_utils import FLOAT_MIN
 
+from free_agency.constants import (LeagueConfig, NUM_LINEUP_OPTIONS, OBS_PLAYER_COLS, TEAM, RATING, AGE,
+                                   DRAFT_PICK_NUMBER, IS_ROOKIE, BIRD_TEAM, BELIEF_VAR)
+
+# --- Input scaling ----------------------------------------------------------------------------------------
+# The env gives observations in real units; every input is scaled here, in one place, as (x - centre) / scale.
+# Fixed constants rounded from the spread over a simulated 10-season episode. This is input scaling for
+# optimisation only: it changes nothing the policy can learn.
+_CFG = LeagueConfig()
+
+# Market, per player (column of the observed market -> (centre, scale)). The RATING column holds the BELIEF.
+# TEAM, CONTRACT_LEN, SALARY and OFFERS are always 0 for listed players and are dropped; a "filled" channel
+# marks real players, and empty slots are all zeros.
+MARKET_SCALING = {
+    RATING: (0.0, 2.0),              # belief, sd ~1.8
+    AGE: (27.0, 5.0),                # mean ~29, sd ~4
+    DRAFT_PICK_NUMBER: (0.0, 60.0),  # 1-61
+    IS_ROOKIE: (0.0, 1.0),
+    BIRD_TEAM: (0.0, 1.0),           # 1 = I hold this player's Bird rights
+    BELIEF_VAR: (3.0, 1.0),          # mean ~3.2, sd ~0.9
+}
+
+# Team context (observation key -> (centre, scale)); keys not listed are already unit-sized and pass as they are.
+TEAM_KEYS = ["my_team", "my_team_rating", "relative_team_strength", "my_team_avg_age", "n_players_team",
+             "n_players_team_relative", "win_pct", "team_salary", "standing", "has_history", "games_played_pct",
+             "win_pct_history", "rating_history", "history_mask", "cap_projection", "phase"]
+TEAM_SCALING = {
+    "my_team": (0.0, 2.0),                  # beliefs, sd ~1.5
+    "my_team_rating": (0.0, 5.0),           # sum of beliefs, sd ~4.3
+    "rating_history": (0.0, 5.0),           # sd ~3.9
+    "relative_team_strength": (0.0, 5.0),   # team belief sum minus league mean
+    "my_team_avg_age": (26.0, 2.0),         # mean ~26, sd ~1
+    "n_players_team": (0.0, 10.0),
+    "team_salary": (0.0, _CFG.salary_cap),  # $M -> share of the cap
+    "cap_projection": (0.0, _CFG.salary_cap),
+    "standing": (0.0, _CFG.n_teams),        # rank -> share of the league
+}
+HISTORY_KEYS = ("win_pct_history", "rating_history")   # zeroed where history_mask is 0
+
 
 class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
     """
-    Expects the Dict observation space defined in FreeAgencyEnv:
-        action_mask               : (n_actions,)
-        phase                     : (2, )
-        games_played_pct            : (1, )
-        free_agents                : (n_free_agents, N_PLAYER_COLS)
-        my_team                   : (players_per_team,)
-        my_team_rating             : (1,)
-        my_team_avg_age             : (1,)
-        n_players_team               : (1,)
-        win_pct                     : (1,)
-        season                       : (1,)
-        team_salary                   : (1,)
-        standing                       : (1,)
-        has_history                     : (1,)
-        relative_team_strength           : (1,)   # z-score of team strength vs league
-        n_players_team_relative            : (1,)   # z-score of roster headcount vs league
+    Policy and value network for the Dict observation of FreeAgencyEnv (env_parallel.py).
+
+    Offers are scored by a SHARED player scorer: every market slot i gets its 40 offer scores
+    (salary x length) from the same small network applied to [e_i, t], where e_i is that player's
+    embedding and t the team context. Nothing in the network is specific to a slot.
+
+        e_i   = Conv1d over the scaled market (sorted by belief), one 64-d embedding per slot
+        t     = trunk([mean of e_i over filled slots, team features])
+        score(i, salary, length) = scorer([e_i, t])[salary, length]
+        pass + lineup scores      = other_head(t)
+        value                     = value_layer(t)
+
+    Action order matches contracts.decode_flat_action: slot * (n_sal * n_len) + salary * n_len + length,
+    then pass, then the lineups.
     """
 
     def setup(self):
         super().setup()
-        print("=== MODEL CUDA DIAGNOSTIC ===")
-        print("torch:", torch.__version__)
-        print("torch CUDA:", torch.version.cuda)
-        print("CUDA available:", torch.cuda.is_available())
-        print("CUDA device count:", torch.cuda.device_count())
+        self.orig_space = getattr(self.observation_space, "original_space", self.observation_space)
+        self.n_free_agents = self.orig_space["free_agents"].shape[0]
 
-        try:
-            print("CUDA device:", torch.cuda.current_device())
-            print("CUDA name:", torch.cuda.get_device_name(0))
-        except Exception as e:
-            print("CUDA INIT ERROR:", repr(e))
-        # self.observation_space / self.action_space / self.model_config are
-        # already set by the base class before setup() runs.
-        self.orig_space = getattr(
-            self.observation_space, "original_space", self.observation_space
-        )
+        # Market scaling as tensors (buffers move with the module to the GPU)
+        self.team_col = OBS_PLAYER_COLS.index(TEAM)   # -1 in this column marks an empty market slot
+        cols = list(MARKET_SCALING)
+        self.register_buffer("mkt_idx", torch.tensor([OBS_PLAYER_COLS.index(c) for c in cols]))
+        self.register_buffer("mkt_centre", torch.tensor([MARKET_SCALING[c][0] for c in cols]))
+        self.register_buffer("mkt_scale", torch.tensor([MARKET_SCALING[c][1] for c in cols]))
+        n_market_channels = 1 + len(cols)   # filled flag + scaled columns
 
-        self.n_free_agents, self.n_player_cols = self.orig_space["free_agents"].shape
-        self.players_per_team = self.orig_space["my_team"].shape[0]
-        self.history_window = self.orig_space["win_pct_history"].shape[0]
-        self.cap_horizon = self.orig_space["cap_projection"].shape[0]
-        self.phase_vec_size = self.orig_space["phase"].shape[0]
-
-        # print(f"THE SIZE OF THE PHASE VECTOR IS: {self.phase_vec_size}")
+        self.n_offer_types = len(_CFG.salary_ranges) * len(_CFG.contract_lengths)   # 8 salaries x 5 lengths
+        self.n_other = 1 + NUM_LINEUP_OPTIONS                                         # pass + lineups
+        assert self.n_free_agents * self.n_offer_types + self.n_other == self.action_space.n, \
+            "action space does not match LeagueConfig: salary/length grid or lineup count changed"
 
         player_embed_dim = 64
         conv_hidden = self.model_config.get("conv_hidden", 64)
+        hidden = 128
 
-        # Positional encoder over the ratings-sorted free-agent list.
+        # Per-player embedding; the market is sorted by belief, so the width-3 filter also sees neighbours.
         self.player_conv = nn.Sequential(
-            nn.Conv1d(self.n_player_cols, conv_hidden, kernel_size=3, padding=1),
+            nn.Conv1d(n_market_channels, conv_hidden, kernel_size=3, padding=1),
             nn.LeakyReLU(),
             nn.Conv1d(conv_hidden, player_embed_dim, kernel_size=3, padding=1),
             nn.LeakyReLU(),
         )
-        player_feat_dim = player_embed_dim * self.n_free_agents
 
-        self.market_encoder = nn.Sequential(
-            nn.Linear(player_feat_dim, 128),
-            nn.LeakyReLU(),
-        )
-
-        # my_team_rating, win_pct, team_salary, standing, has_history,
-        # relative_team_strength, n_players_team_relative,
-        # my_team_avg_age, n_players_team, games_played_pct
-        scalar_dim = 10
-        history_input_dim = self.history_window * 3
-        team_raw_dim = (
-            self.players_per_team + scalar_dim + history_input_dim + self.cap_horizon + self.phase_vec_size
-        )
-        self.team_norm = nn.LayerNorm(team_raw_dim)
+        team_raw_dim = sum(int(np.prod(self.orig_space[k].shape)) for k in TEAM_KEYS)
         self.team_encoder = nn.Sequential(
-            nn.Linear(team_raw_dim, 128),
+            nn.Linear(team_raw_dim, hidden),
             nn.LeakyReLU(),
-            nn.Linear(128, 128),
+            nn.Linear(hidden, hidden),
             nn.LeakyReLU(),
         )
 
-        combined_dim = 128 + 128 + 64
+        # Context t from the market summary and the team
         self.trunk = nn.Sequential(
-            nn.Linear(combined_dim, 256),
+            nn.Linear(player_embed_dim + hidden, 256),
             nn.LeakyReLU(),
-            nn.Linear(256, 128),
+            nn.Linear(256, hidden),
             nn.LeakyReLU(),
         )
 
-        num_outputs = self.action_space.n
-        self.logits_layer = nn.Linear(128, num_outputs)
-        self.value_layer = nn.Linear(128, 1)
+        # Shared scorer: [e_i, t] -> 40 offer scores for player i (same weights for every slot)
+        self.scorer = nn.Sequential(
+            nn.Linear(player_embed_dim + hidden, hidden),
+            nn.LeakyReLU(),
+            nn.Linear(hidden, self.n_offer_types),
+        )
+        self.other_head = nn.Linear(hidden, self.n_other)
+        self.value_layer = nn.Linear(hidden, 1)
 
-    def _compute_trunk(self, batch):
-        """Shared feature extraction used by both the policy and value heads."""
+    def _scaled_market(self, free_agents):
+        """(B, n_free_agents, n_cols) raw market -> (B, n_free_agents, channels) scaled; empty slots all zero."""
+        filled = (free_agents[..., self.team_col] != -1).float().unsqueeze(-1)
+        x = (free_agents[..., self.mkt_idx] - self.mkt_centre) / self.mkt_scale
+        return torch.cat([filled, x * filled], dim=-1), filled
+
+    def _scaled_team(self, obs):
+        mask = obs["history_mask"].float()
+        parts = []
+        for k in TEAM_KEYS:
+            centre, scale = TEAM_SCALING.get(k, (0.0, 1.0))
+            x = (obs[k].float() - centre) / scale
+            if k in HISTORY_KEYS:
+                x = x * mask
+            parts.append(x.reshape(x.shape[0], -1))
+        return torch.cat(parts, dim=-1)
+
+    def _encode(self, batch):
+        """Player embeddings (B, n_free_agents, 64), context t (B, 128) and the action mask."""
         obs = batch[Columns.OBS]
+        market, filled = self._scaled_market(obs["free_agents"].float())
 
-        action_mask = obs["action_mask"].float()
-        phase = obs["phase"].float()
-        games_played_pct = obs["games_played_pct"].float()
-        free_agents = obs["free_agents"].float()  # (B, n_free_agents, n_cols)
-        my_team = obs["my_team"].float()
-        my_team_rating = obs["my_team_rating"].float()
-        my_team_avg_age = obs["my_team_avg_age"].float()
-        n_players_team = obs["n_players_team"].float()
-        win_pct = obs["win_pct"].float()
-        team_salary = obs["team_salary"].float()
-        standing = obs["standing"].float()
-        has_history = obs["has_history"].float()
-        relative_team_strength = obs["relative_team_strength"].float()
-        n_players_team_relative = obs["n_players_team_relative"].float()
-        history_mask = obs["history_mask"].float()
-        win_pct_history = obs["win_pct_history"].float() * history_mask
-        rating_history = obs["rating_history"].float() * history_mask
-        cap_projection = obs["cap_projection"].float()
+        emb = self.player_conv(market.permute(0, 2, 1)).permute(0, 2, 1)       # (B, n_free_agents, 64)
+        market_summary = (emb * filled).sum(1) / filled.sum(1).clamp(min=1.0)  # mean over filled slots only
+        team_feat = self.team_encoder(self._scaled_team(obs))
 
-        # Conv1d wants channel-first: (B, C=n_cols, L=n_free_agents)
-        x = free_agents.permute(0, 2, 1)
-        x = self.player_conv(x)
-        market_summary = torch.mean(x, dim=2)
-        x_flat = x.reshape(x.shape[0], -1)
-        market_feat = self.market_encoder(x_flat)
-
-        history_vars = torch.cat([win_pct_history, rating_history, history_mask], dim=-1)
-        scalars = torch.cat(
-            [
-                games_played_pct,
-                my_team_rating,
-                win_pct,
-                team_salary,
-                standing,
-                has_history,
-                relative_team_strength,
-                n_players_team_relative,
-                my_team_avg_age,
-                n_players_team,
-            ],
-            dim=-1,
-        )
-
-        raw_team_context = torch.cat([my_team, scalars, history_vars, cap_projection, phase], dim=-1)
-        normed_team_context = self.team_norm(raw_team_context)
-        team_feat = self.team_encoder(normed_team_context)
-
-        combined = torch.cat([market_feat, market_summary, team_feat], dim=-1)
-        trunk_out = self.trunk(combined)
-
-        return trunk_out, action_mask
-
-    def _masked_logits(self, trunk_out, action_mask):
-        logits = self.logits_layer(trunk_out)
-        inf_mask = torch.clamp(torch.log(action_mask), min=FLOAT_MIN)
-        return logits + inf_mask
+        t = self.trunk(torch.cat([market_summary, team_feat], dim=-1))
+        return emb, t, obs["action_mask"].float()
 
     @override(TorchRLModule)
     def _forward(self, batch, **kwargs):
-        # Covers forward_exploration() and forward_inference() as long as you
-        # don't need separate exploration/inference behavior.
-        trunk_out, action_mask = self._compute_trunk(batch)
-        masked_logits = self._masked_logits(trunk_out, action_mask)
-        return {Columns.ACTION_DIST_INPUTS: masked_logits}
+        emb, t, action_mask = self._encode(batch)
+        ctx = t.unsqueeze(1).expand(-1, emb.shape[1], -1)                 # (B, n_free_agents, 128)
+        offers = self.scorer(torch.cat([emb, ctx], dim=-1))               # (B, n_free_agents, 40)
+        offers = offers.reshape(offers.shape[0], -1)                      # slot-major, as decode_flat_action
+        logits = torch.cat([offers, self.other_head(t)], dim=-1)          # (B, n_actions)
+        logits = logits + torch.clamp(torch.log(action_mask), min=FLOAT_MIN)
+        return {Columns.ACTION_DIST_INPUTS: logits}
 
     @override(ValueFunctionAPI)
     def compute_values(self, batch, embeddings=None):
-        # Called separately by the PPO Learner to get value estimates.
-        # We recompute the trunk here since we didn't cache embeddings from
-        # _forward(); this costs one extra forward pass through the shared
-        # trunk during training but keeps the module simple and correct.
-        trunk_out, _ = self._compute_trunk(batch)
-        return self.value_layer(trunk_out).squeeze(-1)
+        _, t, _ = self._encode(batch)
+        return self.value_layer(t).squeeze(-1)
