@@ -43,9 +43,13 @@ from scipy import stats
 from statsmodels.tools.numdiff import approx_hess3
 import statsmodels.formula.api as smf
 
-DATA = "../data/processed/own_rapm_entries.csv"
+DATA = "../data/processed/own_rapm_box_entries.csv"     # own_rapm_entries.csv + BBRef WS/48, BPM (build_box_table.py)
 FIRST_YEAR = 2006
 UNDRAFTED = 61
+# HEURISTIC (user-approved): box-score ratings are treated as missing below 50 possessions. There they are not
+# Gaussian (WS/48 x 100 from -126 to +271, kurtosis 18.7 vs < 0.7 above 50 poss; BPM similar) and would drive the
+# noise parameters. About 190 of 5,666 seasons. RAPM for those seasons is kept. Sensitivity: section 10.
+BOX_MIN_POSS = 50
 
 
 def load_panel(path=DATA):
@@ -57,23 +61,28 @@ def load_panel(path=DATA):
     return df, seasons
 
 
-def make_arrays(df, T):
-    """Players x seasons arrays for the filter. Ages advance one year per season from the first season."""
+def make_arrays(df, T, box_min_poss=BOX_MIN_POSS):
+    """Players x seasons arrays for the filter. Ages advance one year per season from the first season.
+    ws (WS/48 x 100) is NaN where unmatched or possessions < box_min_poss; it is used only by the WS model."""
     players = np.sort(df["player_id"].unique())
     idx = {p: i for i, p in enumerate(players)}
     N = len(players)
     y = np.full((T, N), np.nan)
     poss = np.full((T, N), np.nan)
+    ws = np.full((T, N), np.nan)
+    bpm = np.full((T, N), np.nan)
     col = df["player_id"].map(idx).to_numpy()
     y[df["t"], col] = df["rapm"]
     poss[df["t"], col] = df["possessions"]
+    ws[df["t"], col] = np.where(df["possessions"] >= box_min_poss, df["ws48"], np.nan)
+    bpm[df["t"], col] = np.where(df["possessions"] >= box_min_poss, df["bpm"], np.nan)
 
     first = df.sort_values("t").groupby("player_id").first().loc[players]
     first_t = first["t"].to_numpy()
     age = first["age"].to_numpy()[None, :] + (np.arange(T)[:, None] - first_t[None, :])
     drafted = first["draft_year"].notna().to_numpy()
     rookie = np.where(drafted, first["draft_year"].to_numpy() >= FIRST_YEAR, first_t > 0)
-    return {"players": players, "N": N, "T": T, "y": y, "poss": poss, "age": age,
+    return {"players": players, "N": N, "T": T, "y": y, "poss": poss, "ws": ws, "bpm": bpm, "age": age,
             "first_t": first_t, "rookie": rookie, "draft": first["draft_position"].to_numpy()}
 
 
@@ -107,6 +116,20 @@ def age_drift(p, age):
 NAMES = ["c", "rho", "b1", "b2", "log_tau2", "log_sigma2", "log_k", "a0", "a1", "log_Pr", "mv", "log_Pv"]
 DRAFT_NAMES = ["d1", "d2"]          # only in the diagnostic fit: rookie mean + d1*(pick-30) + d2*(pick-30)^2
 SPLINE_MODEL_NAMES = [n for n in NAMES if n not in ("b1", "b2")] + SPLINE_NAMES   # age-spline variant
+# WS VARIANT (section 10): Basketball-Reference WS/48 (x 100, wins per 4,800 minutes) as a second measurement of
+# talent. RAPM stays the ANCHOR of theta's scale, so theta is in RAPM points in every model and can be compared.
+#     RAPM_t = s*theta_t + s*u_t,                     u_t ~ N(0, sigma2/poss)          (unchanged)
+#     WS_t   = m + g*theta_t + b_i + e_t,             e_t ~ N(0, om/poss),  corr(u_t, e_t) = r
+#     b_i ~ N(0, phi2): a player's PERSISTENT box-score gap (WS/48 over- or under-rates some kinds of player),
+#     constant over a career, independent of theta at entry (ASSUMPTION).
+# Why b_i: in the earlier RAPM+BPM model (STATE_SPACE_RECORD), a box-score measurement without it made the
+# one-step RAPM errors autocorrelated within player (0.087): theta absorbed the box score's bias.
+# r (via r_z, r = tanh(r_z)) is identified only through the dynamics, so it is 0 unless r_z is passed.
+# State (theta, b). Each measurement is a row: loading on theta, loading on b, offset, noise variance.
+# The RAPM-only model is the special case with no WS row (b stays 0).
+WS_NAMES = ["m", "g", "log_om", "log_phi2"]
+WS_MODEL_NAMES = NAMES + WS_NAMES
+WS_R_NAMES = WS_MODEL_NAMES + ["r_z"]
 
 
 def unpack(x, names):
@@ -116,15 +139,32 @@ def unpack(x, names):
             p[name[4:]] = np.exp(p[name])
     p.setdefault("d1", 0.0)
     p.setdefault("d2", 0.0)
+    p.setdefault("phi2", 0.0)
+    p["r"] = np.tanh(p["r_z"]) if "r_z" in p else 0.0
     return p
+
+
+def rapm_row(p, poss):
+    """RAPM measurement: loading on theta, loading on b, offset, noise variance (ridge shrinkage s)."""
+    s = poss / (poss + p["k"])
+    return s, np.zeros_like(s), np.zeros_like(s), p["sigma2"] * s ** 2 / poss
+
+
+def ws_row(p, poss):
+    """WS/48 measurement: loading on theta, loading on b, offset, noise variance."""
+    one_ = np.ones_like(poss)
+    return p["g"] * one_, one_, p["m"] * one_, p["om"] / poss
 
 
 def kalman(p, d, keep=False, grid=False):
     """Log-likelihood. With keep=True also returns per-observation one-step diagnostics. With grid=True also
     returns (T, N) arrays of predicted and filtered talent for every season after entry, including seasons a
-    player missed (there filtered = predicted)."""
+    player missed (there filtered = predicted).
+    State (theta, b): a, ab = means; P, Pb, Pc = var theta, var b, cov(theta, b)."""
     N, T = d["N"], d["T"]
     a, P = np.zeros(N), np.zeros(N)
+    ab, Pb, Pc = np.zeros(N), np.zeros(N), np.zeros(N)
+    use_ws = "g" in p
     ll, rows = 0.0, []
     G = {k: np.full((T, N), np.nan) for k in ("theta_pred", "P_pred", "theta_filt", "P_filt")}
     for t in range(T):
@@ -132,6 +172,7 @@ def kalman(p, d, keep=False, grid=False):
         old = d["first_t"] < t
         a[old] = p["c"] + p["rho"] * a[old] + age_drift(p, age[old])
         P[old] = p["rho"] ** 2 * P[old] + p["tau2"]
+        Pc[old] = p["rho"] * Pc[old]                    # b is constant: ab, Pb unchanged
 
         new = d["first_t"] == t
         rk, vt = new & d["rookie"], new & ~d["rookie"]
@@ -139,31 +180,70 @@ def kalman(p, d, keep=False, grid=False):
         a[rk] = p["a0"] + p["a1"] * (age[rk] - 22) + p["d1"] * pick + p["d2"] * pick ** 2
         P[rk] = p["Pr"]
         a[vt], P[vt] = p["mv"], p["Pv"]
+        ab[new], Pb[new], Pc[new] = 0.0, p["phi2"], 0.0
         entered = d["first_t"] <= t
         if grid:
             G["theta_pred"][t, entered], G["P_pred"][t, entered] = a[entered], P[entered]
 
         obs = ~np.isnan(d["y"][t])
         poss = d["poss"][t, obs]
-        s = poss / (poss + p["k"])
-        H = p["sigma2"] * s ** 2 / poss
-        v = d["y"][t, obs] - s * a[obs]
-        F = s ** 2 * P[obs] + H
-        ll += -0.5 * np.sum(np.log(2 * np.pi * F) + v ** 2 / F)
+        a_o, P_o, ab_o, Pb_o, Pc_o = a[obs], P[obs], ab[obs], Pb[obs], Pc[obs]
+        zt, zb, off, H = rapm_row(p, poss)
+        R1 = (zt * P_o + zb * Pc_o, zt * Pc_o + zb * Pb_o)          # RAPM row of Z P
+        pred = zt * a_o + zb * ab_o + off
+        F = R1[0] * zt + R1[1] * zb + H                            # marginal one-step variance of RAPM
+        v = d["y"][t, obs] - pred
+        two = ~np.isnan(d["ws"][t, obs]) if use_ws else np.zeros(obs.sum(), bool)
+        one = ~two
         if keep:
-            rows.append(pd.DataFrame({"t": t, "i": np.flatnonzero(obs), "pred_theta": a[obs], "pred_var": P[obs],
-                                      "y": d["y"][t, obs], "pred_y": s * a[obs], "F": F, "poss": poss,
+            rows.append(pd.DataFrame({"t": t, "i": np.flatnonzero(obs), "pred_theta": a_o, "pred_var": P_o,
+                                      "y": d["y"][t, obs], "pred_y": pred, "F": F, "poss": poss,
                                       "age": age[obs], "first_obs": new[obs], "rookie": d["rookie"][obs],
                                       "years_in": t - d["first_t"][obs]}))
-        K = P[obs] * s / F
-        a[obs] = a[obs] + K * v
-        P[obs] = P[obs] - K * s * P[obs]
+
+        # RAPM only: one row
+        ll += -0.5 * np.sum(np.log(2 * np.pi * F[one]) + v[one] ** 2 / F[one])
+        K0, K1 = R1[0][one] / F[one], R1[1][one] / F[one]
+        a_o[one] += K0 * v[one]
+        ab_o[one] += K1 * v[one]
+        P_o[one], Pc_o[one], Pb_o[one] = (P_o[one] - K0 * R1[0][one], Pc_o[one] - K0 * R1[1][one],
+                                          Pb_o[one] - K1 * R1[1][one])
+
+        # RAPM and WS: two rows, errors correlated r
+        if two.any():
+            A1 = (R1[0][two], R1[1][two])
+            wt, wb, wo, H2 = ws_row(p, poss[two])
+            A2 = (wt * P_o[two] + wb * Pc_o[two], wt * Pc_o[two] + wb * Pb_o[two])   # WS row of Z P
+            H1 = H[two]
+            v1 = v[two]
+            v2 = d["ws"][t, obs][two] - (wt * a_o[two] + wb * ab_o[two] + wo)
+            F11 = F[two]
+            F12 = A1[0] * wt + A1[1] * wb + p["r"] * np.sqrt(H1 * H2)
+            F22 = A2[0] * wt + A2[1] * wb + H2
+            det = F11 * F22 - F12 ** 2
+            ll += -0.5 * np.sum(np.log((2 * np.pi) ** 2 * det)
+                                + (F22 * v1 ** 2 - 2 * F12 * v1 * v2 + F11 * v2 ** 2) / det)
+            # gain K = P Z' F^{-1}; row j of P Z' = (A1[j], A2[j]), j = theta, b
+            Kt = ((A1[0] * F22 - A2[0] * F12) / det, (A2[0] * F11 - A1[0] * F12) / det)
+            Kb = ((A1[1] * F22 - A2[1] * F12) / det, (A2[1] * F11 - A1[1] * F12) / det)
+            a_o[two] += Kt[0] * v1 + Kt[1] * v2
+            ab_o[two] += Kb[0] * v1 + Kb[1] * v2
+            P_o[two], Pc_o[two], Pb_o[two] = (P_o[two] - Kt[0] * A1[0] - Kt[1] * A2[0],
+                                              Pc_o[two] - Kt[0] * A1[1] - Kt[1] * A2[1],
+                                              Pb_o[two] - Kb[0] * A1[1] - Kb[1] * A2[1])
+            if keep:                                    # marginal one-step WS forecast (diagnostics)
+                rows[-1].loc[two, "ws"] = d["ws"][t, obs][two]
+                rows[-1].loc[two, "pred_ws"] = d["ws"][t, obs][two] - v2
+                rows[-1].loc[two, "F_ws"] = F22
+                rows[-1].loc[two, "ws_z"] = v2 / np.sqrt(F22)
+        a[obs], P[obs], ab[obs], Pb[obs], Pc[obs] = a_o, P_o, ab_o, Pb_o, Pc_o
         if grid:
             G["theta_filt"][t, entered], G["P_filt"][t, entered] = a[entered], P[entered]
 
         if keep:
             rows[-1]["filt_theta"] = a[obs]
             rows[-1]["filt_var"] = P[obs]
+            rows[-1]["filt_b"], rows[-1]["filt_Pb"], rows[-1]["filt_Pc"] = ab[obs], Pb[obs], Pc[obs]
     if grid:
         return ll, G
     if keep:
@@ -175,11 +255,15 @@ def kalman(p, d, keep=False, grid=False):
 
 X0 = {"c": -0.2, "rho": 0.8, "b1": -0.05, "b2": -0.005, "log_tau2": np.log(1.0), "log_sigma2": np.log(8800),
       "log_k": np.log(2000), "a0": -1.5, "a1": -0.1, "log_Pr": np.log(2.0), "mv": 0.0, "log_Pv": np.log(4.0),
-      "d1": 0.0, "d2": 0.0, **{g: 0.0 for g in SPLINE_NAMES}}
+      "d1": 0.0, "d2": 0.0, **{g: 0.0 for g in SPLINE_NAMES},
+      "r_z": 0.0}
+# Starting values for the WS measurement (WS/48 x 100: mean about 8, sd about 5; talent sd about 2 RAPM points)
+X0_WS = {**X0, "m": 8.0, "g": 2.0, "log_om": np.log(15000), "log_phi2": np.log(4.0)}
 
 
-def fit(d, names=NAMES, fixed=None, se=True):
-    """MLE. fixed: dict of parameters held at a value (e.g. {"rho": 1.0} for the random-walk test)."""
+def fit(d, names=NAMES, fixed=None, se=True, x0=None):
+    """MLE. fixed: dict of parameters held at a value (e.g. {"rho": 1.0} for the random-walk test).
+    x0: starting values (default X0; X0_WS for the WS model)."""
     fixed = fixed or {}
     free = [n for n in names if n not in fixed]
 
@@ -187,7 +271,7 @@ def fit(d, names=NAMES, fixed=None, se=True):
         val = -kalman(unpack(np.r_[x, list(fixed.values())], free + list(fixed)), d)
         return val if np.isfinite(val) else 1e12
 
-    x0 = np.array([X0[n] for n in free])
+    x0 = np.array([(x0 or X0)[n] for n in free])
     res = minimize(negll, x0, method="L-BFGS-B", options={"maxiter": 5000, "maxfun": 50000})
     res = minimize(negll, res.x, method="Nelder-Mead", options={"maxiter": 20000, "xatol": 1e-6, "fatol": 1e-6})
     est = pd.Series(res.x, index=free)
@@ -200,10 +284,13 @@ def fit(d, names=NAMES, fixed=None, se=True):
 
 
 def simulate(p, d, rng):
-    """Synthetic RAPM with the same structure (entry, gaps, ages, possessions) as the real panel."""
+    """Synthetic RAPM (and WS for the WS model) with the same structure (entry, gaps, ages, possessions) as the
+    real panel."""
     N, T = d["N"], d["T"]
     theta = np.zeros(N)
     y = np.full((T, N), np.nan)
+    ws = d["ws"].copy()
+    bias = np.sqrt(p["phi2"]) * rng.normal(0, 1, N) if "g" in p else np.zeros(N)   # persistent b_i
     for t in range(T):
         age = d["age"][t]
         old = d["first_t"] < t
@@ -216,8 +303,12 @@ def simulate(p, d, rng):
         obs = ~np.isnan(d["y"][t])
         poss = d["poss"][t, obs]
         s = poss / (poss + p["k"])
-        y[t, obs] = s * theta[obs] + s * rng.normal(0, np.sqrt(p["sigma2"] / poss))
-    return {**d, "y": y}
+        u = rng.normal(0, 1, obs.sum())
+        y[t, obs] = s * theta[obs] + s * np.sqrt(p["sigma2"] / poss) * u
+        if "g" in p:                                    # WS where the real panel has it, error corr r with RAPM
+            e = np.sqrt(p["om"] / poss) * (p["r"] * u + np.sqrt(1 - p["r"] ** 2) * rng.normal(0, 1, obs.sum()))
+            ws[t, obs] = np.where(np.isnan(d["ws"][t, obs]), np.nan, p["m"] + p["g"] * theta[obs] + bias[obs] + e)
+    return {**d, "y": y, "ws": ws}
 
 
 def report(f, title):
@@ -488,8 +579,16 @@ def simulate_selected(p, d, eta, rng):
     obs = ~np.isnan(d["y"])
     y = np.full((T, N), np.nan)
     s = poss[obs] / (poss[obs] + p["k"])
-    y[obs] = s * theta_all[obs] + s * rng.normal(0, np.sqrt(p["sigma2"] / poss[obs]))
-    return {**d, "y": y, "poss": poss}
+    u = rng.normal(0, 1, obs.sum())
+    y[obs] = s * theta_all[obs] + s * np.sqrt(p["sigma2"] / poss[obs]) * u
+    if "g" not in p:
+        return {**d, "y": y, "poss": poss}
+    # WS variant (section 10): WS for every observed season with (reassigned) possessions >= BOX_MIN_POSS
+    bias = np.broadcast_to(np.sqrt(p["phi2"]) * rng.normal(0, 1, N), (T, N))       # persistent b_i
+    e = np.sqrt(p["om"] / poss[obs]) * (p["r"] * u + np.sqrt(1 - p["r"] ** 2) * rng.normal(0, 1, obs.sum()))
+    ws = np.full((T, N), np.nan)
+    ws[obs] = np.where(poss[obs] >= BOX_MIN_POSS, p["m"] + p["g"] * theta_all[obs] + bias[obs] + e, np.nan)
+    return {**d, "y": y, "poss": poss, "ws": ws}
 
 
 def z_gradient(p, d):
@@ -935,12 +1034,21 @@ def iterate_ols(seg, R):
 
 
 def iterate_ss(seg, p, R):
+    """RAPM draws iterated forward from the filtered theta at the start. With a player random effect (section 12),
+    seg also holds the filtered permanent level (mu0, vmu, cmu = cov(theta, mu)): drawn jointly with theta, and
+    theta reverts toward it."""
     n, K = seg["age"].shape
-    th = seg["m0"][None, :] + np.sqrt(seg["v0"])[None, :] * rng.standard_normal((R, n))
+    z1 = rng.standard_normal((R, n))
+    th = seg["m0"][None, :] + np.sqrt(seg["v0"])[None, :] * z1
+    mu = 0.0
+    if "mu0" in seg:
+        l21 = seg["cmu"] / np.sqrt(seg["v0"])
+        mu = seg["mu0"][None, :] + l21[None, :] * z1 + np.sqrt(np.maximum(seg["vmu"] - l21 ** 2, 0))[None, :] * rng.standard_normal((R, n))
     out = np.full((R, n, K), np.nan)
     for s in range(K):
         ok = ~np.isnan(seg["age"][:, s])
-        th[:, ok] = (p["c"] + p["rho"] * th[:, ok] + age_drift(p, seg["age"][ok, s])[None, :]
+        mu_ok = mu[:, ok] if "mu0" in seg else 0.0
+        th[:, ok] = (p["c"] + p["rho"] * th[:, ok] + (1 - p["rho"]) * mu_ok + age_drift(p, seg["age"][ok, s])[None, :]
                      + rng.normal(0, np.sqrt(p["tau2"]), (R, ok.sum())))
         ps = seg["poss"][ok, s]
         sf = ps / (ps + p["k"])
@@ -1149,3 +1257,1088 @@ pt = pd.DataFrame(ptab)
 print("\nP(T(y_rep) >= T(y)) by model (near 0 or 1 = misfit):")
 print(pt.pivot_table(index=["kind", "stat"], columns="model", values="P(T(y_rep) >= T(y))", observed=True).round(2).to_string())
 print("Figures in", CMP_DIR.resolve())
+
+
+#%%
+# ================= 10. WS/48 AS A SECOND MEASUREMENT (model in WS VARIANT, top of file) =================
+# Needs sections 2 (main, P_), 5 (simulate_selected, groups), 6 (FIG_DIR), 8a (P_BC) and 9 (seg_3, gen_3,
+# iterate_ols, obs_key, starts3, MODEL_COL, OBS_C, R_CMP, BEST_OLS).
+# The joint log-likelihood includes WS, so it cannot be compared with the RAPM-only one. Models are compared on
+# predicting RAPM (the only thing both forecast), each filtering on its own information.
+# RAPM is the anchor in both models, so theta (and the rookie prior) is in RAPM points in both.
+# The exports (2b) still come from the RAPM-only model: switching them is a separate decision.
+WS_DIR = FIG_DIR / "ws48"
+WS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# 10a. Check the (theta, b) update against a dense matrix Kalman filter on a few players, with r and phi2 > 0
+def dense_loglik(p, d, cols):
+    ll_ = 0.0
+    for i in cols:
+        x, Pm = None, None
+        for t in range(d["first_t"][i], d["T"]):
+            age_ = d["age"][t, i]
+            if x is None:
+                m0 = p["a0"] + p["a1"] * (age_ - 22) if d["rookie"][i] else p["mv"]
+                x, Pm = np.array([m0, 0.0]), np.diag([p["Pr"] if d["rookie"][i] else p["Pv"], p["phi2"]])
+            else:
+                Tm = np.diag([p["rho"], 1.0])
+                x = np.array([p["c"] + p["rho"] * x[0] + age_drift(p, np.array([age_]))[0], x[1]])
+                Pm = Tm @ Pm @ Tm.T + np.diag([p["tau2"], 0.0])
+            if np.isnan(d["y"][t, i]):
+                continue
+            n_ = d["poss"][t, i]
+            s_ = n_ / (n_ + p["k"])
+            H1, H2 = p["sigma2"] * s_ ** 2 / n_, p["om"] / n_
+            Z1, o1 = np.array([s_, 0.0]), 0.0
+            if np.isnan(d["ws"][t, i]):
+                Z, R, yv, off_ = Z1[None, :], np.array([[H1]]), np.array([d["y"][t, i]]), np.array([o1])
+            else:
+                Z = np.vstack([Z1, [p["g"], 1.0]])
+                c_ = p["r"] * np.sqrt(H1 * H2)
+                R, yv, off_ = np.array([[H1, c_], [c_, H2]]), np.array([d["y"][t, i], d["ws"][t, i]]), np.array([o1, p["m"]])
+            Fm = Z @ Pm @ Z.T + R
+            mu0 = Z @ x + off_
+            ll_ += stats.multivariate_normal.logpdf(yv, mu0, Fm)
+            Kg = Pm @ Z.T @ np.linalg.inv(Fm)
+            x, Pm = x + Kg @ (yv - mu0), Pm - Kg @ Z @ Pm
+    return ll_
+
+
+chk_p = unpack(np.array([X0_WS[n] for n in WS_MODEL_NAMES] + [np.arctanh(0.3)]), WS_R_NAMES)
+cols = np.random.default_rng(0).choice(D["N"], 40, replace=False)
+sub = {**D, "N": 40, **{k: D[k][:, cols] for k in ("y", "poss", "ws", "age")},
+       **{k: D[k][cols] for k in ("players", "first_t", "rookie", "draft")}}
+np.testing.assert_allclose(kalman(chk_p, sub), dense_loglik(chk_p, sub, range(40)), rtol=1e-9)
+print("(theta, b) filter matches the dense Kalman filter")
+
+#%%
+# 10b. Fit, r profile, parameter recovery
+ws_fit = fit(D, names=WS_MODEL_NAMES, x0=X0_WS)
+report(ws_fit, "RAPM + WS/48 with persistent box-score gap b_i, r = 0")
+P_WS = ws_fit["p"]
+prof = []
+for r_ in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]:
+    f_ = ws_fit if r_ == 0 else fit(D, names=WS_R_NAMES, fixed={"r_z": np.arctanh(r_)}, se=False, x0=X0_WS)
+    _, ii = kalman(f_["p"], D, keep=True)
+    prof.append({"r": r_, "loglik": f_["loglik"], **{k: f_["p"][k] for k in ["rho", "tau2", "sigma2", "k", "a0", "Pr", "g", "phi2"]},
+                 "RAPM z autocorr": np.nan, "_inn": ii})
+prof = pd.DataFrame(prof)
+prof["LR vs r=0"] = 2 * (prof["loglik"] - prof["loglik"].iloc[0])
+
+TRUE_WS = {**ws_fit["est"].to_dict(), "r_z": np.arctanh(0.3)}
+rng = np.random.default_rng(3)
+rec_w = []
+for rep in range(3):
+    syn = simulate(unpack(np.array([TRUE_WS[n] for n in WS_R_NAMES]), WS_R_NAMES), D, rng)
+    f_ = fit(syn, names=WS_R_NAMES, se=(rep == 0), x0=X0_WS)
+    rec_w.append(f_["est"])
+    if rep == 0:
+        se_w = f_["se"]
+rec_w = pd.DataFrame(rec_w)
+print("\nRecovery (WS model, true r = 0.3 i.e. r_z = 0.310):")
+print(pd.DataFrame({"true": pd.Series(TRUE_WS), "mean_est": rec_w.mean(), "sd_est": rec_w.std(),
+                    "se_rep0": se_w, "(mean-true)/se": (rec_w.mean() - pd.Series(TRUE_WS)) / se_w}).round(3).to_string())
+
+#%%
+# 10c. Parameters and in-sample diagnostics. Lag-1 autocorrelation of one-step errors within player: a correct
+# filter has serially uncorrelated innovations; |x| > 0.03 is about 2 SE.
+def lag_corr(inn_, col):
+    x_ = inn_[["t", "i", col]].dropna()
+    z_ = x_.merge(x_.assign(t=x_["t"] + 1).rename(columns={col: "prev"}), on=["t", "i"])
+    return z_[col].corr(z_["prev"])
+
+
+prof["RAPM z autocorr"] = [lag_corr(ii, "z") for ii in prof["_inn"]]
+prof["WS z autocorr"] = [lag_corr(ii, "ws_z") for ii in prof["_inn"]]
+print("\nProfile over r (error correlation of RAPM and WS within a season):")
+print(prof.drop(columns="_inn").round(3).to_string(index=False))
+# r decision rule (user-approved): free r only if peaked (LR > 4), recovered, AND autocorrelations stay < 0.03
+P_WS_R3 = fit(D, names=WS_R_NAMES, fixed={"r_z": np.arctanh(0.3)}, se=False, x0=X0_WS)["p"]
+
+KEYW = ["c", "rho", "b1", "b2", "tau2", "sigma2", "k", "a0", "a1", "Pr", "mv", "Pv", "m", "g", "om", "phi2", "r"]
+print("\nParameters (theta in RAPM points in both models):")
+print(pd.DataFrame({"RAPM only": {k: P_.get(k, np.nan) for k in KEYW}, "WS r=0": {k: P_WS[k] for k in KEYW},
+                    "WS r=0.3": {k: P_WS_R3[k] for k in KEYW}}).round(3).to_string())
+
+diag = {}
+for name, p_ in [("RAPM only", P_), ("WS r=0", P_WS), ("WS r=0.3", P_WS_R3)]:
+    _, ii = kalman(p_, D, keep=True)
+    zb = ii.groupby(pd.cut(ii["poss"], [0, 300, 1000, 3000, 4500, 8000]), observed=True)["z"].mean()
+    diag[name] = {"RAPM z lag-1 autocorr": lag_corr(ii, "z"),
+                  "WS z lag-1 autocorr": lag_corr(ii, "ws_z") if "ws_z" in ii else np.nan,
+                  "median filtered sd, first season": np.sqrt(ii.loc[ii["years_in"] == 0, "filt_var"]).median(),
+                  "median filtered sd, 3rd season": np.sqrt(ii.loc[ii["years_in"] == 2, "filt_var"]).median(),
+                  **{f"mean RAPM z, poss {b}": v for b, v in zb.items()}}
+print("\nIn-sample diagnostics:")
+print(pd.DataFrame(diag).round(3).to_string())
+
+#%%
+# 10d. Out of sample, expanding window: one-step forecasts for players observed in t and t+1
+def mask_after(d, h):
+    keep_ = np.arange(d["T"])[:, None] <= h
+    return {**d, "y": np.where(keep_, d["y"], np.nan), "ws": np.where(keep_, d["ws"], np.nan)}
+
+
+OOS_MODELS = {"RAPM only": (NAMES, None, None), "WS r=0": (WS_MODEL_NAMES, None, X0_WS),
+              "WS r=0.3": (WS_R_NAMES, {"r_z": np.arctanh(0.3)}, X0_WS)}
+rows = []
+for t in range(MIN_TRAIN - 1, D["T"] - 1):
+    for name, (names_, fx, x0_) in OOS_MODELS.items():
+        pt = fit(mask_after(D, t), names=names_, fixed=fx, se=False, x0=x0_)["p"]
+        _, it = kalman(pt, mask_after(D, t + 1), keep=True)
+        rows.append(it[(it["t"] == t + 1) & ~it["first_obs"]].assign(model=name))
+    print("done fold", SEASONS[t + 1])
+oos_w = pd.concat(rows, ignore_index=True)
+
+
+def oos_metrics(y_, mu_, F_):
+    z_ = (y_ - mu_) / np.sqrt(F_)
+    return pd.Series({"n": len(y_), "RMSE": np.sqrt(((y_ - mu_) ** 2).mean()),
+                      "log score": stats.norm.logpdf(y_, mu_, np.sqrt(F_)).mean(),
+                      **{f"cover{int(c * 100)}": (np.abs(z_) <= stats.norm.ppf(0.5 + c / 2)).mean()
+                         for c in (0.5, 0.8, 0.9, 0.95)},
+                      "mean z": z_.mean(), "var z": z_.var(), "KS p (PIT)": stats.kstest(stats.norm.cdf(z_), "uniform").pvalue})
+
+
+print("\nOut-of-sample one-step RAPM forecasts:")
+print(oos_w.groupby("model").apply(lambda g: oos_metrics(g["y"], g["pred_y"], g["F"])).round(3).to_string())
+print("\nSame, poss > 2500:")
+print(oos_w[oos_w["poss"] > 2500].groupby("model").apply(lambda g: oos_metrics(g["y"], g["pred_y"], g["F"])).round(3).to_string())
+oos_w["z"] = (oos_w["y"] - oos_w["pred_y"]) / np.sqrt(oos_w["F"])
+print("\nMean RAPM z by possessions (out of sample):")
+print(oos_w.groupby(["model", pd.cut(oos_w["poss"], [0, 300, 1000, 3000, 4500, 8000])], observed=True)["z"]
+      .mean().unstack().round(2).to_string())
+wz = oos_w[oos_w["model"].str.startswith("WS")].dropna(subset=["ws"])
+print("\nWS model's own out-of-sample WS/48 forecasts (calibration check, not a model comparison):")
+print(wz.groupby("model").apply(lambda g: oos_metrics(g["ws"], g["pred_ws"], g["F_ws"])).round(3).to_string())
+
+#%%
+# 10e. Selection check with WS: minutes follow perceived talent (eta = 2, as section 5). Same synthetic leagues
+# fitted with and without WS. Hypothesis: WS is not ridge-shrunk, so low-minute bad rookies are visible.
+rng = np.random.default_rng(17)
+sel_w = []
+for rep in range(4):
+    syn = simulate_selected(P_WS, D, 2.0, rng)
+    for name, names_, x0_ in [("RAPM only", NAMES, None), ("WS r=0", WS_MODEL_NAMES, X0_WS)]:
+        fs = fit(syn, names=names_, se=False, x0=x0_)["p"]
+        sel_w.append({"model": name, **{k: fs[k] - P_WS[k] for k in ["rho", "tau2", "a0", "a1", "Pr", "mv", "Pv"]}})
+print("\nSelection check (eta = 2, 4 reps): mean naive-fit bias (estimate - truth), truth = WS fit")
+print(pd.DataFrame(sel_w).groupby("model").mean().round(3).to_string())
+
+#%%
+# 10f. Sensitivity to BOX_MIN_POSS
+sens = {}
+for mp_ in [0, 50, 150]:
+    f_ = ws_fit if mp_ == BOX_MIN_POSS else fit(make_arrays(df, len(SEASONS), box_min_poss=mp_), names=WS_MODEL_NAMES, se=False, x0=X0_WS)
+    sens[f"BOX_MIN_POSS={mp_}"] = {k: f_["p"][k] for k in ["rho", "tau2", "a0", "a1", "Pr", "g", "m", "om", "phi2"]}
+print("\nSensitivity to the box-score possessions cutoff:")
+print(pd.DataFrame(sens).round(3).to_string())
+
+#%%
+# 10g. Rookie prior N(a0 + a1(age-22), Pr), RAPM points in both models
+def rookie_row(p_, entry_age):
+    mu, sd = p_["a0"] + p_["a1"] * (entry_age - 22), np.sqrt(p_["Pr"])
+    return {"mean": mu, "sd": sd, "p90": mu + 1.2816 * sd, "p99": mu + 2.3263 * sd}
+
+
+priors = {"RAPM only": P_, "WS r=0": P_WS, "WS r=0.3": P_WS_R3}
+if "P_BC" in globals():
+    priors["RAPM only, bias-corrected eta=2"] = P_BC
+rk_tab = pd.concat({age_: pd.DataFrame({n: rookie_row(p_, age_) for n, p_ in priors.items()}).T
+                    for age_ in (19, 20, 22)}, names=["entry age", "model"])
+print("\nRookie talent prior (RAPM points per 100 possessions):")
+print(rk_tab.round(2).to_string())
+print("SEs: RAPM only a0 %.3f a1 %.3f log_Pr %.3f | WS a0 %.3f a1 %.3f log_Pr %.3f" % (
+    main["se"]["a0"], main["se"]["a1"], main["se"]["log_Pr"], ws_fit["se"]["a0"], ws_fit["se"]["a1"], ws_fit["se"]["log_Pr"]))
+
+grid_ = np.linspace(-9, 7, 400)
+dens = pd.concat([pd.DataFrame({"theta": grid_, "model": n,
+                                "density": stats.norm.pdf(grid_, rookie_row(p_, 20)["mean"], rookie_row(p_, 20)["sd"])})
+                  for n, p_ in priors.items() if n != "WS r=0.3"])
+(ggplot(dens, aes("theta", "density", color="model")) + geom_line(size=1)
+ + labs(x="Rookie talent theta (RAPM points per 100 possessions)", y="Density", color="",
+        title="Rookie talent prior at entry age 20") + theme_bw()
+ + theme(figure_size=(9, 5.5), legend_position="bottom")
+ ).save(WS_DIR / "3_rookie_prior.png", dpi=150, verbose=False)
+
+#%%
+# 10h. Attenuation plots, three seasons ahead (same segments as section 9's 8_attenuation_3_ahead.png)
+# WS model: start from the filtered joint posterior of (theta, b) at t, propagate theta, then draw RAPM and WS
+# at the actual possessions of t+3. In-sample parameters, as in section 9.
+WS_COL = "#2a9d55"
+_, inn_ws = kalman(P_WS, D, keep=True)
+filt_ws = {(D["players"][i], t): (m_, b_, v_, vb_, vc_) for t, i, m_, b_, v_, vb_, vc_
+           in inn_ws[["t", "i", "filt_theta", "filt_b", "filt_var", "filt_Pb", "filt_Pc"]].itertuples(index=False)}
+pidx = {p_: i for i, p_ in enumerate(D["players"])}
+
+
+def iterate_ws(starts, seg, p, R):
+    """Returns RAPM and WS draws (R, n, K) from the WS model, started at the filtered (theta, b) at t."""
+    n, K = seg["age"].shape
+    st = np.array([filt_ws[k] for k in starts])
+    L11 = np.sqrt(st[:, 2])
+    L21 = st[:, 4] / L11
+    L22 = np.sqrt(np.maximum(st[:, 3] - L21 ** 2, 0))
+    z1, z2 = rng.standard_normal((R, n)), rng.standard_normal((R, n))
+    th, bb_ = st[:, 0] + L11 * z1, st[:, 1] + L21 * z1 + L22 * z2
+    out_r, out_w = np.full((R, n, K), np.nan), np.full((R, n, K), np.nan)
+    for s_ in range(K):
+        ok = ~np.isnan(seg["age"][:, s_])
+        th[:, ok] = (p["c"] + p["rho"] * th[:, ok] + age_drift(p, seg["age"][ok, s_])[None, :]
+                     + rng.normal(0, np.sqrt(p["tau2"]), (R, ok.sum())))
+        ps = seg["poss"][ok, s_]
+        zt, zb, off, H = rapm_row(p, ps)
+        u = rng.standard_normal((R, ok.sum()))
+        out_r[:, ok, s_] = zt * th[:, ok] + zb * bb_[:, ok] + off + np.sqrt(H) * u
+        wt, wb, wo, H2 = ws_row(p, ps)
+        e = np.sqrt(H2) * (p["r"] * u + np.sqrt(1 - p["r"] ** 2) * rng.standard_normal((R, ok.sum())))
+        out_w[:, ok, s_] = wt * th[:, ok] + wb * bb_[:, ok] + wo + e
+    return out_r, out_w
+
+
+rng = np.random.default_rng(41)
+ws_r3, ws_w3 = iterate_ws(starts3, seg_3, P_WS, R_CMP)
+gen_3_ws = {"State-space (RAPM only)": gen_3["State-space"], BEST_OLS: gen_3[BEST_OLS],
+            "State-space (RAPM + WS)": ws_r3[:, :, 2]}
+y_3 = seg_3["actual"][:, 2]
+COLS_W = {"State-space (RAPM only)": MODEL_COL["State-space"], BEST_OLS: MODEL_COL[BEST_OLS],
+          "State-space (RAPM + WS)": WS_COL, "Observed": OBS_C}
+
+
+def attenuation_frame(start, actual, draws):
+    dec = pd.qcut(start, 10, labels=False)
+    out = [pd.DataFrame({"decile": np.arange(1, 11), "value": pd.Series(actual).groupby(dec).mean().to_numpy(), "what": "Observed"})]
+    for m_, g_ in draws.items():
+        out.append(pd.DataFrame({"decile": np.arange(1, 11), "value": pd.Series(g_.mean(0)).groupby(dec).mean().to_numpy(), "what": m_}))
+    return pd.concat(out)
+
+
+def attenuation_plot(frame, xlab, ylab, title, path):
+    (ggplot(frame, aes("decile", "value", color="what")) + geom_line(size=1) + geom_point(size=2.5)
+     + scale_color_manual(values=COLS_W) + scale_x_continuous(breaks=list(range(1, 11)))
+     + labs(x=xlab, y=ylab, color="", title=title) + theme_bw()
+     + theme(figure_size=(9, 5.5), legend_position="bottom")).save(path, dpi=150, verbose=False)
+
+
+attenuation_plot(attenuation_frame(seg_3["start_rapm"], y_3, gen_3_ws),
+                 "Decile of RAPM in season t (1 = worst, 10 = best)", "Mean RAPM in season t+3",
+                 "Attenuation in RAPM: three seasons ahead, simulated forward from season t",
+                 WS_DIR / "1_attenuation_3_ahead_rapm.png")
+
+# WS units: segments where WS is observed at t and at t+3. OLS analogue on WS (lag1 + lag2 + age + poss),
+# in-sample, iterated with its own draws like section 9's OLS.
+ws_of = {(D["players"][i], t): D["ws"][t, i] for t, i in zip(*np.nonzero(~np.isnan(D["ws"])))}
+okw = np.array([(p_, t + 3) in ws_of and (p_, t) in ws_of for p_, t in starts3])
+starts_w = [k for k, o in zip(starts3, okw) if o]
+seg_w = {k: (v[okw] if np.ndim(v) else v) for k, v in seg_3.items()}
+ws_start = np.array([ws_of[k] for k in starts_w])
+ws_actual = np.array([ws_of[(p_, t + 3)] for p_, t in starts_w])
+ws_lag2 = np.array([ws_of.get((p_, t - 1), 0.0) for p_, t in starts_w])
+ws_miss2 = np.array([float((p_, t - 1) not in ws_of) for p_, t in starts_w])
+
+wp = pd.DataFrame([{"p": p_, "t": t, "ws": w} for (p_, t), w in ws_of.items()])
+wp = wp.merge(df[["player_id", "t", "age", "possessions"]].rename(columns={"player_id": "p"}), on=["p", "t"])
+wp = (wp.merge(wp[["p", "t", "ws", "age", "possessions"]].assign(t=wp["t"] - 1)
+               .rename(columns={"ws": "ws_next", "age": "age_next", "possessions": "poss_next"}), on=["p", "t"])
+        .merge(wp[["p", "t", "ws"]].assign(t=wp["t"] + 1).rename(columns={"ws": "ws_lag2"}), on=["p", "t"], how="left"))
+wp["miss2"] = wp["ws_lag2"].isna().astype(float)
+wp["ws_lag2"] = wp["ws_lag2"].fillna(0.0)
+wp["lp"] = np.log(wp["poss_next"])
+WS_OLS = "OLS (WS) lag1+lag2+age+poss"
+ols_ws = smf.ols("ws_next ~ (ws + ws_lag2) * lp + miss2 + I(age_next-27) + I((age_next-27)**2)", data=wp).fit()
+COLS_W[WS_OLS] = MODEL_COL[BEST_OLS]
+
+lag, lag2_, miss_ = (np.repeat(x_[None, :], R_CMP, 0).astype(float) for x_ in (ws_start, ws_lag2, ws_miss2))
+for s_ in range(3):
+    X_ = pd.DataFrame({"ws": lag.ravel(), "ws_lag2": lag2_.ravel(), "miss2": miss_.ravel(),
+                       "age_next": np.tile(seg_w["age"][:, s_], R_CMP), "lp": np.tile(np.log(seg_w["poss"][:, s_]), R_CMP)})
+    draw = ols_ws.predict(X_).to_numpy().reshape(R_CMP, -1) + rng.normal(0, np.sqrt(ols_ws.scale), lag.shape)
+    lag2_, miss_, lag = lag, np.zeros_like(miss_), draw
+attenuation_plot(attenuation_frame(ws_start, ws_actual, {"State-space (RAPM + WS)": ws_w3[:, okw, 2], WS_OLS: lag}),
+                 "Decile of WS/48 x 100 in season t (1 = worst, 10 = best)", "Mean WS/48 x 100 in season t+3",
+                 "Attenuation in WS/48: three seasons ahead, simulated forward from season t",
+                 WS_DIR / "2_attenuation_3_ahead_ws.png")
+
+att_tab = {}
+for name, (start, actual, draws) in {"RAPM": (seg_3["start_rapm"], y_3, gen_3_ws),
+                                     "WS": (ws_start, ws_actual, {"State-space (RAPM + WS)": ws_w3[:, okw, 2], WS_OLS: lag})}.items():
+    top_, bot_ = start >= np.quantile(start, 0.9), start <= np.quantile(start, 0.1)
+    for m_, g_ in draws.items():
+        mu = g_.mean(0)
+        att_tab[(name, m_)] = {"n": len(actual), "RMSE": np.sqrt(((actual - mu) ** 2).mean()),
+                               "bias top decile": (actual[top_] - mu[top_]).mean(),
+                               "bias bottom decile": (actual[bot_] - mu[bot_]).mean(),
+                               "p99 draws": np.quantile(g_, 0.99), "p99 actual": np.quantile(actual, 0.99)}
+print("\nThree seasons ahead (positive bias = model too pessimistic):")
+print(pd.DataFrame(att_tab).T.round(3).to_string())
+print("Figures in", WS_DIR.resolve())
+
+
+#%%
+# ================= 11. ALL THREE MEASUREMENTS: RAPM + BPM + WS/48 =================
+# Needs sections 2 (P_), 4 (MIN_TRAIN), 8a (P_BC), 9 (seg_3, starts3, gen_3, iterate_ss, MODEL_COL, OBS_C, R_CMP,
+# BEST_OLS) and 10 (mask_after, oos_metrics, lag_corr, rookie_row, WS_DIR, P_WS).
+# RAPM stays the anchor (theta in RAPM points). Each box score has its own persistent gap; the gaps are correlated
+# with each other, and so are the two box scores' season errors (same box score underneath; user-approved):
+#     RAPM_t = s*theta_t + s*u_t,                    u ~ N(0, sigma2/poss)
+#     BPM_t  = m_b + g_b*theta_t + bB_i + eB_t,      eB ~ N(0, om_b/poss)
+#     WS_t   = m_w + g_w*theta_t + bW_i + eW_t,      eW ~ N(0, om_w/poss),  corr(eB, eW) = q
+#     (bB_i, bW_i) ~ N(0, [[phi_b, rb*sqrt(phi_b phi_w)], [., phi_w]]), constant per player, independent of theta.
+#     corr(u, eB) = corr(u, eW) = 0 (r = 0, see section 10).
+# State (theta, bB, bW); a measurement missing in a season is dropped from that season's update.
+# kalman3 uses BPM only if "g_b" is in p and WS only if "g_w" is in p, so RAPM+BPM, RAPM+WS and RAPM+both run
+# through the same code. (The RAPM-only model stays on kalman() above.)
+CORE_X0 = {k: X0[k] for k in NAMES}
+# Section 12 adds a player random effect mu_i (permanent level, variance smu2) as a 4th state component. Without
+# "smu2" in p, mu is identically 0 and kalman3 / simulate3 are the section-11 models.
+BPM3 = ["m_b", "g_b", "log_om_b", "log_phi_b"]
+WS3 = ["m_w", "g_w", "log_om_w", "log_phi_w"]
+BOTH3 = BPM3 + WS3 + ["rb_z", "q_z"]
+X0_3 = {**CORE_X0, "m_b": -0.75, "g_b": 0.9, "log_om_b": np.log(2650), "log_phi_b": np.log(1.0),
+        "m_w": 8.7, "g_w": 1.8, "log_om_w": np.log(15000), "log_phi_w": np.log(7.0),
+        "rb_z": np.arctanh(0.5), "q_z": np.arctanh(0.7), "log_smu2": np.log(1.0)}
+NAMES3 = {"RAPM+BPM": NAMES + BPM3, "RAPM+WS": NAMES + WS3, "RAPM+BPM+WS": NAMES + BOTH3}
+
+
+def unpack3(x, names):
+    p = unpack(x, names)
+    p["rb"] = np.tanh(p["rb_z"]) if "rb_z" in p else 0.0
+    p["q"] = np.tanh(p["q_z"]) if "q_z" in p else 0.0
+    return p
+
+
+def kalman3(p, d, keep=False):
+    """Log-likelihood of the multi-measurement model (batched matrix Kalman filter).
+    State (theta, mu, bB, bW): talent, permanent level (section 12; 0 unless "smu2" in p), BPM gap, WS gap.
+    theta_{t+1} = c + rho*theta_t + (1-rho)*mu + drift(age) + w."""
+    N, T = d["N"], d["T"]
+    use = [("rapm", True), ("bpm", "g_b" in p), ("ws", "g_w" in p)]
+    smu2 = p.get("smu2", 0.0)
+    phi_b, phi_w = p.get("phi_b", 0.0), p.get("phi_w", 0.0)
+    x = np.zeros((N, 4))
+    P = np.zeros((N, 4, 4))
+    Tm = np.eye(4)
+    Tm[0, 0], Tm[0, 1] = p["rho"], 1 - p["rho"]
+    Pb0 = np.array([[phi_b, p["rb"] * np.sqrt(phi_b * phi_w)], [p["rb"] * np.sqrt(phi_b * phi_w), phi_w]])
+    ll, rows = 0.0, []
+    for t in range(T):
+        age = d["age"][t]
+        old = d["first_t"] < t
+        x[old, 0] = p["c"] + p["rho"] * x[old, 0] + (1 - p["rho"]) * x[old, 1] + age_drift(p, age[old])
+        P[old] = Tm @ P[old] @ Tm.T
+        P[old, 0, 0] += p["tau2"]
+
+        new = d["first_t"] == t
+        rk, vt = new & d["rookie"], new & ~d["rookie"]
+        x[new] = 0.0
+        P[new] = 0.0
+        x[rk, 0] = p["a0"] + p["a1"] * (age[rk] - 22)
+        x[vt, 0] = p["mv"]
+        P[rk, 0, 0] = p["Pr"] + smu2
+        P[vt, 0, 0] = p["Pv"] + smu2
+        P[new, 0, 1] = P[new, 1, 0] = P[new, 1, 1] = smu2           # theta_0 = prior mean + mu + x_0
+        P[np.ix_(new, [2, 3], [2, 3])] = Pb0
+
+        obs = np.flatnonzero(~np.isnan(d["y"][t]))
+        poss = d["poss"][t, obs]
+        s_ = poss / (poss + p["k"])
+        Y = np.column_stack([d["y"][t, obs], d["bpm"][t, obs], d["ws"][t, obs]])
+        avail = ~np.isnan(Y) & np.array([u_ for _, u_ in use])[None, :]
+        Zall = np.zeros((len(obs), 3, 4))
+        Zall[:, 0, 0] = s_
+        if "g_b" in p:
+            Zall[:, 1, 0], Zall[:, 1, 2] = p["g_b"], 1.0
+        if "g_w" in p:
+            Zall[:, 2, 0], Zall[:, 2, 3] = p["g_w"], 1.0
+        off = np.column_stack([np.zeros(len(obs)), np.full(len(obs), p.get("m_b", 0.0)), np.full(len(obs), p.get("m_w", 0.0))])
+        Hd = np.column_stack([p["sigma2"] * s_ ** 2 / poss, p.get("om_b", 1.0) / poss, p.get("om_w", 1.0) / poss])
+        Rall = np.zeros((len(obs), 3, 3))
+        Rall[:, [0, 1, 2], [0, 1, 2]] = Hd
+        Rall[:, 1, 2] = Rall[:, 2, 1] = p["q"] * np.sqrt(Hd[:, 1] * Hd[:, 2])
+        if keep:
+            xp, Pp = x[obs].copy(), P[obs].copy()
+            pred = np.einsum("nij,nj->ni", Zall, xp) + off
+            Fm = np.einsum("nij,njk,nlk->nil", Zall, Pp, Zall) + Rall
+            sd = np.sqrt(np.stack([Fm[:, j, j] for j in range(3)], 1))
+            z_ = np.where(avail, (Y - pred) / sd, np.nan)
+            rows.append(pd.DataFrame({"t": t, "i": obs, "y": Y[:, 0], "pred_y": pred[:, 0], "F": Fm[:, 0, 0],
+                                      "poss": poss, "age": age[obs], "first_obs": new[obs], "rookie": d["rookie"][obs],
+                                      "years_in": t - d["first_t"][obs], "pred_theta": xp[:, 0], "pred_var": Pp[:, 0, 0],
+                                      "z": z_[:, 0], "bpm_z": z_[:, 1], "ws_z": z_[:, 2]}))
+        for pat in np.unique(avail, axis=0):               # same measurements available -> one batched update
+            grp = np.flatnonzero((avail == pat).all(1))
+            js = np.flatnonzero(pat)
+            ii = obs[grp]
+            Z = Zall[grp][:, js, :]
+            R = Rall[grp][:, js][:, :, js]
+            v = Y[grp][:, js] - np.einsum("nij,nj->ni", Z, x[ii]) - off[grp][:, js]
+            ZP = np.einsum("nij,njk->nik", Z, P[ii])
+            F = np.einsum("nik,nlk->nil", ZP, Z) + R
+            Finv = np.linalg.inv(F)
+            _, logdet = np.linalg.slogdet(F)
+            ll += -0.5 * np.sum(len(js) * np.log(2 * np.pi) + logdet + np.einsum("ni,nij,nj->n", v, Finv, v))
+            K = np.einsum("nki,nkj->nij", ZP, Finv)          # P Z' F^-1 (P symmetric)
+            x[ii] += np.einsum("nij,nj->ni", K, v)
+            P[ii] -= np.einsum("nij,njk->nik", K, ZP)
+        if keep:
+            rows[-1]["filt_theta"], rows[-1]["filt_var"] = x[obs, 0], P[obs, 0, 0]
+            rows[-1]["filt_mu"], rows[-1]["filt_vmu"], rows[-1]["filt_cmu"] = x[obs, 1], P[obs, 1, 1], P[obs, 0, 1]
+    if keep:
+        return ll, pd.concat(rows, ignore_index=True)
+    return ll
+
+
+def fit3(d, names, se=True, fixed=None):
+    """MLE for kalman3 models. fixed: dict of parameters held at a value (e.g. {"log_smu2": ...} for a profile)."""
+    fixed = fixed or {}
+    free = [n for n in names if n not in fixed]
+    allnames = free + list(fixed)
+
+    def negll(x_):
+        val = -kalman3(unpack3(np.r_[x_, list(fixed.values())], allnames), d)
+        return val if np.isfinite(val) else 1e12
+
+    res = minimize(negll, np.array([X0_3[n] for n in free]), method="L-BFGS-B", options={"maxiter": 5000, "maxfun": 50000})
+    res = minimize(negll, res.x, method="Nelder-Mead", options={"maxiter": 30000, "xatol": 1e-6, "fatol": 1e-6})
+    out = {"est": pd.Series(res.x, index=free), "loglik": -res.fun,
+           "p": unpack3(np.r_[res.x, list(fixed.values())], allnames), "converged": res.success}
+    if se:
+        out["se"] = pd.Series(np.sqrt(np.diag(np.linalg.inv(approx_hess3(res.x, negll)))), index=free)
+    return out
+
+
+def simulate3(p, d, rng):
+    """Synthetic RAPM (and BPM / WS where the model uses them) on the real panel structure, with the permanent
+    level mu if "smu2" in p."""
+    N, T = d["N"], d["T"]
+    phi_b, phi_w = p.get("phi_b", 0.0), p.get("phi_w", 0.0)
+    e1, e2 = rng.standard_normal(N), rng.standard_normal(N)
+    bias = np.column_stack([np.sqrt(phi_b) * e1, np.sqrt(phi_w) * (p["rb"] * e1 + np.sqrt(1 - p["rb"] ** 2) * e2)])
+    mu = np.sqrt(p["smu2"]) * rng.standard_normal(N) if "smu2" in p else np.zeros(N)
+    theta = np.zeros(N)
+    y, bp, ws_ = (np.full((T, N), np.nan) for _ in range(3))
+    for t in range(T):
+        age = d["age"][t]
+        old = d["first_t"] < t
+        theta[old] = (p["c"] + p["rho"] * theta[old] + (1 - p["rho"]) * mu[old] + age_drift(p, age[old])
+                      + rng.normal(0, np.sqrt(p["tau2"]), old.sum()))
+        new = d["first_t"] == t
+        rk, vt = new & d["rookie"], new & ~d["rookie"]
+        theta[rk] = p["a0"] + p["a1"] * (age[rk] - 22) + mu[rk] + rng.normal(0, np.sqrt(p["Pr"]), rk.sum())
+        theta[vt] = p["mv"] + mu[vt] + rng.normal(0, np.sqrt(p["Pv"]), vt.sum())
+        obs = ~np.isnan(d["y"][t])
+        poss = d["poss"][t, obs]
+        s_ = poss / (poss + p["k"])
+        y[t, obs] = s_ * theta[obs] + s_ * np.sqrt(p["sigma2"] / poss) * rng.standard_normal(obs.sum())
+        if "g_b" in p or "g_w" in p:
+            u1, u2 = rng.standard_normal(obs.sum()), rng.standard_normal(obs.sum())
+            if "g_b" in p:
+                eb = np.sqrt(p["om_b"] / poss) * u1
+                bp[t, obs] = np.where(np.isnan(d["bpm"][t, obs]), np.nan, p["m_b"] + p["g_b"] * theta[obs] + bias[obs, 0] + eb)
+            if "g_w" in p:
+                ew = np.sqrt(p["om_w"] / poss) * (p["q"] * u1 + np.sqrt(1 - p["q"] ** 2) * u2)
+                ws_[t, obs] = np.where(np.isnan(d["ws"][t, obs]), np.nan, p["m_w"] + p["g_w"] * theta[obs] + bias[obs, 1] + ew)
+    return {**d, "y": y, "bpm": bp, "ws": ws_}
+
+
+# 11a. Checks: (i) RAPM+WS through kalman3 = kalman() WS model; (ii) 3-measurement filter = dense filter
+p_ws3 = {**P_WS, "m_w": P_WS["m"], "g_w": P_WS["g"], "om_w": P_WS["om"], "phi_w": P_WS["phi2"], "rb": 0.0, "q": 0.0}
+for k_ in ("m", "g", "om", "phi2"):
+    p_ws3.pop(k_)
+np.testing.assert_allclose(kalman3(p_ws3, D), kalman(P_WS, D), rtol=1e-9)
+
+
+def dense3(p, d, cols):
+    """Reference filter, one player at a time with full matrices, state (theta, mu, bB, bW)."""
+    ll_ = 0.0
+    smu2, phi_b, phi_w = p.get("smu2", 0.0), p.get("phi_b", 0.0), p.get("phi_w", 0.0)
+    Sb = np.array([[phi_b, p["rb"] * np.sqrt(phi_b * phi_w)], [p["rb"] * np.sqrt(phi_b * phi_w), phi_w]])
+    Tm = np.eye(4)
+    Tm[0, 0], Tm[0, 1] = p["rho"], 1 - p["rho"]
+    for i in cols:
+        xx = None
+        for t in range(d["first_t"][i], d["T"]):
+            age_ = d["age"][t, i]
+            if xx is None:
+                xx = np.array([p["a0"] + p["a1"] * (age_ - 22) if d["rookie"][i] else p["mv"], 0.0, 0.0, 0.0])
+                Pm = np.zeros((4, 4))
+                Pm[0, 0] = (p["Pr"] if d["rookie"][i] else p["Pv"]) + smu2
+                Pm[0, 1] = Pm[1, 0] = Pm[1, 1] = smu2
+                Pm[2:, 2:] = Sb
+            else:
+                xx = Tm @ xx + np.array([p["c"] + age_drift(p, np.array([age_]))[0], 0, 0, 0])
+                Pm = Tm @ Pm @ Tm.T + np.diag([p["tau2"], 0.0, 0.0, 0.0])
+            if np.isnan(d["y"][t, i]):
+                continue
+            n_ = d["poss"][t, i]
+            s_ = n_ / (n_ + p["k"])
+            Z = np.array([[s_, 0, 0, 0], [p.get("g_b", 0.0), 0, 1, 0], [p.get("g_w", 0.0), 0, 0, 1]])
+            off_ = np.array([0.0, p.get("m_b", 0.0), p.get("m_w", 0.0)])
+            h = np.array([p["sigma2"] * s_ ** 2 / n_, p.get("om_b", 1.0) / n_, p.get("om_w", 1.0) / n_])
+            R = np.diag(h)
+            R[1, 2] = R[2, 1] = p["q"] * np.sqrt(h[1] * h[2])
+            yy = np.array([d["y"][t, i], d["bpm"][t, i] if "g_b" in p else np.nan, d["ws"][t, i] if "g_w" in p else np.nan])
+            js = np.flatnonzero(~np.isnan(yy))
+            Z, off_, R, yy = Z[js], off_[js], R[np.ix_(js, js)], yy[js]
+            Fm = Z @ Pm @ Z.T + R
+            ll_ += stats.multivariate_normal.logpdf(yy, Z @ xx + off_, Fm)
+            Kg = Pm @ Z.T @ np.linalg.inv(Fm)
+            xx, Pm = xx + Kg @ (yy - Z @ xx - off_), Pm - Kg @ Z @ Pm
+    return ll_
+
+
+chk3 = unpack3(np.array([X0_3[n] for n in NAMES + BOTH3]), NAMES + BOTH3)
+sub3 = {**D, "N": 40, **{k: D[k][:, cols] for k in ("y", "poss", "ws", "bpm", "age")},
+        **{k: D[k][cols] for k in ("players", "first_t", "rookie", "draft")}}
+np.testing.assert_allclose(kalman3(chk3, sub3), dense3(chk3, sub3, range(40)), rtol=1e-9)
+print("kalman3 checks passed (matches the RAPM+WS model and the dense filter)")
+
+#%%
+# 11b. Fits, recovery of the two new correlations
+fits3 = {name: fit3(D, nm) for name, nm in NAMES3.items()}
+for name, f_ in fits3.items():
+    report(f_, name)
+P3 = {name: f_["p"] for name, f_ in fits3.items()}
+rng = np.random.default_rng(5)
+rec3 = []
+for rep in range(2):
+    syn = simulate3(P3["RAPM+BPM+WS"], D, rng)
+    rec3.append(fit3(syn, NAMES3["RAPM+BPM+WS"], se=False)["est"])
+tru3 = fits3["RAPM+BPM+WS"]["est"]
+print("\nRecovery, RAPM+BPM+WS (2 reps):")
+print(pd.DataFrame({"true": tru3, "mean_est": pd.DataFrame(rec3).mean(),
+                    "(mean-true)/se": (pd.DataFrame(rec3).mean() - tru3) / fits3["RAPM+BPM+WS"]["se"]}).round(3).to_string())
+
+KEY3 = ["rho", "tau2", "sigma2", "k", "a0", "a1", "Pr", "mv", "Pv", "m_b", "g_b", "om_b", "phi_b", "m_w", "g_w", "om_w", "phi_w", "rb", "q"]
+print("\nParameters (theta in RAPM points):")
+print(pd.DataFrame({"RAPM only": {k: P_.get(k, np.nan) for k in KEY3},
+                    **{n: {k: p_.get(k, np.nan) for k in KEY3} for n, p_ in P3.items()}}).round(3).to_string())
+
+diag3 = {}
+for name, p_ in [("RAPM only", P_)] + list(P3.items()):
+    ii = kalman(p_, D, keep=True)[1] if name == "RAPM only" else kalman3(p_, D, keep=True)[1]
+    diag3[name] = {"RAPM z autocorr": lag_corr(ii, "z"),
+                   "BPM z autocorr": lag_corr(ii, "bpm_z") if "bpm_z" in ii and ii["bpm_z"].notna().any() else np.nan,
+                   "WS z autocorr": lag_corr(ii, "ws_z") if "ws_z" in ii and ii["ws_z"].notna().any() else np.nan,
+                   "median filtered sd, first season": np.sqrt(ii.loc[ii["years_in"] == 0, "filt_var"]).median(),
+                   "median filtered sd, 3rd season": np.sqrt(ii.loc[ii["years_in"] == 2, "filt_var"]).median()}
+print("\nIn-sample diagnostics (|autocorr| > 0.03 is about 2 SE):")
+print(pd.DataFrame(diag3).round(3).to_string())
+
+#%%
+# 11c. Out of sample, expanding window: one-step RAPM forecasts (same folds as section 10)
+def mask3(d, h):
+    keep_ = np.arange(d["T"])[:, None] <= h
+    return {**d, **{k: np.where(keep_, d[k], np.nan) for k in ("y", "ws", "bpm")}}
+
+
+rows = []
+theta_next = {}             # (model, t+1) -> belief entering season t+1 (data and parameters up to t), for 11f
+for t in range(MIN_TRAIN - 1, D["T"] - 1):
+    pt = fit(mask3(D, t), se=False)["p"]
+    it = kalman(pt, mask3(D, t + 1), keep=True)[1]
+    rows.append(it[(it["t"] == t + 1) & ~it["first_obs"]].assign(model="RAPM only"))
+    theta_next[("RAPM only", t + 1)] = it.loc[it["t"] == t + 1, ["i", "pred_theta"]]
+    for name, nm in NAMES3.items():
+        pt = fit3(mask3(D, t), nm, se=False)["p"]
+        it = kalman3(pt, mask3(D, t + 1), keep=True)[1]
+        rows.append(it[(it["t"] == t + 1) & ~it["first_obs"]].assign(model=name))
+        theta_next[(name, t + 1)] = it.loc[it["t"] == t + 1, ["i", "pred_theta"]]
+    print("done fold", SEASONS[t + 1])
+oos3 = pd.concat(rows, ignore_index=True)
+print("\nOut-of-sample one-step RAPM forecasts:")
+print(oos3.groupby("model").apply(lambda g: oos_metrics(g["y"], g["pred_y"], g["F"])).round(3).to_string())
+print("\nSame, poss > 2500:")
+print(oos3[oos3["poss"] > 2500].groupby("model").apply(lambda g: oos_metrics(g["y"], g["pred_y"], g["F"])).round(3).to_string())
+oos3["zz"] = (oos3["y"] - oos3["pred_y"]) / np.sqrt(oos3["F"])
+print("\nMean RAPM z by possessions (out of sample):")
+print(oos3.groupby(["model", pd.cut(oos3["poss"], [0, 300, 1000, 3000, 4500, 8000])], observed=True)["zz"]
+      .mean().unstack().round(2).to_string())
+
+#%%
+# 11d. Three seasons ahead (RAPM units, same segments as section 9) and rookie prior
+# RAPM does not load on the box-score gaps, so each model's RAPM draws only need its filtered theta at t.
+rng = np.random.default_rng(43)
+gen3 = {"State-space (RAPM only)": gen_3["State-space"], BEST_OLS: gen_3[BEST_OLS]}
+for name, p_ in P3.items():
+    ii = kalman3(p_, D, keep=True)[1]
+    fk = {(D["players"][i], t): (m_, v_) for t, i, m_, v_ in ii[["t", "i", "filt_theta", "filt_var"]].itertuples(index=False)}
+    seg_m = {**seg_3, "m0": np.array([fk[k][0] for k in starts3]), "v0": np.array([fk[k][1] for k in starts3])}
+    gen3[f"State-space ({name})"] = iterate_ss(seg_m, p_, R_CMP)[:, :, 2]
+COLS3 = {"State-space (RAPM only)": MODEL_COL["State-space"], BEST_OLS: MODEL_COL[BEST_OLS], "Observed": OBS_C,
+         "State-space (RAPM+BPM)": "#9b59b6", "State-space (RAPM+WS)": "#2a9d55", "State-space (RAPM+BPM+WS)": "#c0392b"}
+att3 = attenuation_frame(seg_3["start_rapm"], y_3, gen3)
+(ggplot(att3, aes("decile", "value", color="what")) + geom_line(size=1) + geom_point(size=2.5)
+ + scale_color_manual(values=COLS3) + scale_x_continuous(breaks=list(range(1, 11)))
+ + labs(x="Decile of RAPM in season t (1 = worst, 10 = best)", y="Mean RAPM in season t+3", color="",
+        title="Attenuation in RAPM: three seasons ahead, all measurement sets") + theme_bw()
+ + theme(figure_size=(10, 6), legend_position="bottom")
+ ).save(WS_DIR / "4_attenuation_3_ahead_all.png", dpi=150, verbose=False)
+start = seg_3["start_rapm"]
+top_, bot_ = start >= np.quantile(start, 0.9), start <= np.quantile(start, 0.1)
+print(f"\nThree seasons ahead, RAPM (actual p99 {np.quantile(y_3, .99):.2f}; positive bias = too pessimistic):")
+print(pd.DataFrame({m_: {"RMSE": np.sqrt(((y_3 - g_.mean(0)) ** 2).mean()),
+                         "bias top decile": (y_3[top_] - g_.mean(0)[top_]).mean(),
+                         "bias bottom decile": (y_3[bot_] - g_.mean(0)[bot_]).mean(),
+                         "p99 draws": np.quantile(g_, 0.99)} for m_, g_ in gen3.items()}).T.round(3).to_string())
+
+priors3 = {"RAPM only": P_, **P3}
+if "P_BC" in globals():
+    priors3["RAPM only, bias-corrected eta=2"] = P_BC
+print("\nRookie talent prior (RAPM points per 100 possessions):")
+print(pd.concat({age_: pd.DataFrame({n: rookie_row(p_, age_) for n, p_ in priors3.items()}).T for age_ in (19, 20, 22)},
+                names=["entry age", "model"]).round(2).to_string())
+dens3 = pd.concat([pd.DataFrame({"theta": grid_, "model": n,
+                                 "density": stats.norm.pdf(grid_, rookie_row(p_, 20)["mean"], rookie_row(p_, 20)["sd"])})
+                   for n, p_ in priors3.items()])
+(ggplot(dens3, aes("theta", "density", color="model")) + geom_line(size=1)
+ + labs(x="Rookie talent theta (RAPM points per 100 possessions)", y="Density", color="",
+        title="Rookie talent prior at entry age 20, all measurement sets") + theme_bw()
+ + theme(figure_size=(10, 6), legend_position="bottom")
+ ).save(WS_DIR / "5_rookie_prior_all.png", dpi=150, verbose=False)
+print("Figures in", WS_DIR.resolve())
+
+#%%
+# 11e. Test statistics (as section 9's 3_test_statistics.png) and star trajectories, all measurement sets.
+#  - One-step: out-of-sample forecasts from 11c (same test rows for every model), y_rep ~ N(forecast, F).
+#  - Career continuation: from each player's first observed season, simulate the rest of his first unbroken run
+#    (section 9's segments), each model started from its own filtered theta.
+#  - Star trajectories: players in the top 10% of RAPM at t with seasons t..t+4 all observed, followed 4 seasons.
+SS_MODELS = {"State-space (RAPM only)": P_, **{f"State-space ({n})": p_ for n, p_ in P3.items()}}
+
+
+def filt_lookup(p_):
+    ii = kalman(p_, D, keep=True)[1] if "g_b" not in p_ and "g_w" not in p_ else kalman3(p_, D, keep=True)[1]
+    return {(D["players"][i], t): (m_, v_) for t, i, m_, v_ in ii[["t", "i", "filt_theta", "filt_var"]].itertuples(index=False)}
+
+
+FILT = {name: filt_lookup(p_) for name, p_ in SS_MODELS.items()}
+
+
+def seg_for(seg, starts, name):
+    return {**seg, "m0": np.array([FILT[name][k][0] for k in starts]), "v0": np.array([FILT[name][k][1] for k in starts])}
+
+
+rng = np.random.default_rng(47)
+o3 = {m_: g_.sort_values(["t", "i"]) for m_, g_ in oos3.groupby("model")}
+y_one3 = o3["RAPM only"]["y"].to_numpy()
+assert all(np.allclose(g_["y"].to_numpy(), y_one3) for g_ in o3.values())
+rep_one3 = {f"State-space ({m_})" if m_ != "RAPM only" else "State-space (RAPM only)":
+            g_["pred_y"].to_numpy()[None, :] + np.sqrt(g_["F"].to_numpy())[None, :] * rng.standard_normal((R_CMP, len(g_)))
+            for m_, g_ in o3.items()}
+starts_c = list(zip(runs.index, runs["min"]))
+rep_gen3 = {name: iterate_ss(seg_for(seg_c, starts_c, name), p_, R_CMP)[:, mask_c] for name, p_ in SS_MODELS.items()}
+
+srows, sobs, ptab3 = [], [], []
+for kind, y_, reps_ in [(PANELS[0], y_one3, rep_one3), (PANELS[1], y_gen, rep_gen3)]:
+    for sname, fn in STATS.items():
+        t_obs = fn(y_)
+        sobs.append({"kind": kind, "stat": sname, "value": t_obs})
+        for m_, r_ in reps_.items():
+            t_rep = np.array([fn(x_) for x_ in r_])
+            srows.append(pd.DataFrame({"kind": kind, "stat": sname, "model": m_, "value": t_rep}))
+            ptab3.append({"kind": kind, "stat": sname, "model": m_, "P(T(y_rep) >= T(y))": (t_rep >= t_obs).mean()})
+sr3, so3 = pd.concat(srows), pd.DataFrame(sobs)
+for d_ in (sr3, so3):
+    d_["stat"] = pd.Categorical(d_["stat"], list(STATS)); d_["kind"] = pd.Categorical(d_["kind"], PANELS)
+(ggplot(sr3, aes("value", fill="model"))
+ + geom_histogram(bins=25, alpha=0.45, position="identity", color="white", size=0.2)
+ + geom_vline(so3, aes(xintercept="value"), color=OBS_C, size=1)
+ + scale_fill_manual(values=COLS3) + facet_grid("kind ~ stat", scales="free")
+ + labs(x="Statistic value", y="Replicates", fill="", title="Test statistics: replicates per model vs observed (black line)")
+ + theme_bw() + theme(figure_size=(15, 6.5), legend_position="bottom")
+ ).save(WS_DIR / "6_test_statistics_all.png", dpi=150, verbose=False)
+print("\nP(T(y_rep) >= T(y)) by model (near 0 or 1 = misfit):")
+print(pd.DataFrame(ptab3).pivot_table(index=["kind", "stat"], columns="model", values="P(T(y_rep) >= T(y))",
+                                      observed=True).round(2).to_string())
+
+H_TRAJ = 4
+starts4 = [(p_, t) for (p_, t) in obs_key if all((p_, t + s_) in obs_key for s_ in range(1, H_TRAJ + 1))]
+seg_4 = make_segments(starts4, [H_TRAJ] * len(starts4))
+top4 = seg_4["start_rapm"] >= np.quantile(seg_4["start_rapm"], 0.9)
+traj = [pd.DataFrame({"season": np.arange(H_TRAJ + 1), "what": "Observed",
+                      "value": np.r_[seg_4["start_rapm"][top4].mean(), seg_4["actual"][top4].mean(0)]})]
+for name, p_ in SS_MODELS.items():
+    sim = iterate_ss(seg_for(seg_4, starts4, name), p_, R_CMP)
+    traj.append(pd.DataFrame({"season": np.arange(H_TRAJ + 1), "what": name,
+                              "value": np.r_[seg_4["start_rapm"][top4].mean(), sim[:, top4].mean((0, 1))]}))
+traj = pd.concat(traj)
+print(f"\nStars (top 10% of RAPM at t, n = {top4.sum()}), mean RAPM by season after t:")
+print(traj.pivot(index="what", columns="season", values="value").round(2).to_string())
+(ggplot(traj, aes("season", "value", color="what")) + geom_line(size=1) + geom_point(size=2.5)
+ + scale_color_manual(values=COLS3)
+ + labs(x="Seasons after season t", y="Mean RAPM", color="",
+        title=f"Top 10% in season t, followed forward (n = {top4.sum()})") + theme_bw()
+ + theme(figure_size=(9, 5.5), legend_position="bottom")
+ ).save(WS_DIR / "7_star_trajectory_all.png", dpi=150, verbose=False)
+
+# Stars in terms of theta. Same top-10% group. For each model:
+#  - "estimated": the filtered theta in each season (the model's belief about theta using data up to that season);
+#  - "forecast from t": E[theta_{t+h} | data up to t], the mean recursion of the transition from the filtered theta.
+# If the model is right, the two agree on average (the forecast is the expectation of later beliefs). A forecast
+# below the estimated path = the model expects stars to fade faster than its own later estimates say (attenuation
+# in theta units, independent of how theta maps into RAPM or WS).
+ages4 = seg_4["age"]
+ages0 = np.array([obs_key[k][1] for k in starts4])
+th_rows = []
+for name, p_ in SS_MODELS.items():
+    ii = kalman(p_, D, keep=True)[1] if name == "State-space (RAPM only)" else kalman3(p_, D, keep=True)[1]
+    fk = {(D["players"][i], t): m_ for t, i, m_ in ii[["t", "i", "filt_theta"]].itertuples(index=False)}
+    est = np.array([[fk[(p0, t0 + h)] for h in range(H_TRAJ + 1)] for p0, t0 in starts4])
+    fc = np.empty_like(est)
+    fc[:, 0] = est[:, 0]
+    for h in range(1, H_TRAJ + 1):
+        fc[:, h] = p_["c"] + p_["rho"] * fc[:, h - 1] + age_drift(p_, ages4[:, h - 1])
+    for kind, arr in [("estimated (data up to that season)", est), ("forecast from season t", fc)]:
+        th_rows.append(pd.DataFrame({"season": np.arange(H_TRAJ + 1), "what": name, "kind": kind,
+                                     "value": arr[top4].mean(0)}))
+th_traj = pd.concat(th_rows)
+print("\nStars, mean theta by season after t (RAPM points):")
+print(th_traj.pivot_table(index=["what", "kind"], columns="season", values="value").round(2).to_string())
+(ggplot(th_traj, aes("season", "value", color="what", linetype="kind")) + geom_line(size=1) + geom_point(size=2)
+ + scale_color_manual(values=COLS3)
+ + labs(x="Seasons after season t", y="Mean theta (RAPM points)", color="", linetype="",
+        title=f"Top 10% of RAPM in season t: theta estimated vs forecast (n = {top4.sum()})") + theme_bw()
+ + theme(figure_size=(10, 6.5), legend_position="bottom", legend_box="vertical")
+ ).save(WS_DIR / "8_star_trajectory_theta.png", dpi=150, verbose=False)
+
+#%%
+# 11f. EXTERNAL TEST: actual game results in an unseen season. For every game of season t+1, predicted margin =
+# sum over stints of (sum of home theta - sum of away theta) * possessions / 100, with each player's theta belief
+# entering t+1 from data AND parameters up to t (11c folds; entrants get the entry prior). Actual lineups are given
+# (both models get the same minutes). Game results of t+1 enter neither theta nor the parameters.
+# Benchmark: last season's raw RAPM summed the same way (FLAG: players without a last season count as 0).
+# Metrics: correlation and R^2 with the actual margin; calibration slope of actual ~ intercept + pred (slope 1 =
+# theta has the right scale; intercept = home court). Also by team-season (mean margin per game).
+stints = pd.read_parquet("../data/processed/stints.parquet")
+stints = stints[(stints["home_poss"] + stints["away_poss"]) > 0]
+mins_g = pd.concat([pd.read_parquet(f) for f in sorted(glob.glob("../data/raw/season_minute_files/*.parquet"))])
+mins_g["game_id"] = mins_g["game_id"].astype(int)                 # stored as '0020601221'; stints use 20601221
+team_of_g = mins_g.drop_duplicates(["game_id", "player_id"]).set_index(["game_id", "player_id"])["team"]
+pid = pd.Index(D["players"])
+
+
+def game_metrics(g, models):
+    out = {}
+    for m_ in models:
+        fit_ = smf.ols("actual ~ x", data=pd.DataFrame({"actual": g["actual"], "x": g[m_]})).fit()
+        out[m_] = {"n": len(g), "corr": np.corrcoef(g["actual"], g[m_])[0, 1], "R2": fit_.rsquared,
+                   "slope": fit_.params["x"], "slope se": fit_.bse["x"], "intercept (home court)": fit_.params["Intercept"],
+                   "RMSE": np.sqrt(fit_.mse_resid)}
+    return pd.DataFrame(out).T
+
+
+def game_test(theta_next, models):
+    """Out-of-sample game and team-season tables for the given models (keys of theta_next), plus the naive
+    last-season-RAPM benchmark."""
+    g_rows = []
+    for t1 in range(MIN_TRAIN, D["T"]):
+        st = stints[stints["season"] == SEASONS[t1]]
+        home, away = np.stack(st["home_ids"].to_numpy()), np.stack(st["away_ids"].to_numpy())
+        hi, ai = pid.get_indexer(home.ravel()).reshape(home.shape), pid.get_indexer(away.ravel()).reshape(away.shape)
+        poss = (st["home_poss"] + st["away_poss"]).to_numpy() / 2
+        base = pd.DataFrame({"game_id": st["game_id"].to_numpy(), "actual": (st["home_pts"] - st["away_pts"]).to_numpy(),
+                             "first_home": home[:, 0], "first_away": away[:, 0]})
+        raw = np.zeros(D["N"])
+        ok_ = ~np.isnan(D["y"][t1 - 1])
+        raw[ok_] = D["y"][t1 - 1][ok_]
+        vecs = {"Naive: last-season RAPM": raw}
+        for m_ in models:
+            b_ = theta_next[(m_, t1)]
+            v_ = np.full(D["N"], np.nan)
+            v_[b_["i"].to_numpy()] = b_["pred_theta"].to_numpy()
+            vecs[m_] = v_
+        for m_, v_ in vecs.items():
+            assert (hi >= 0).all() and (ai >= 0).all() and not np.isnan(v_[hi]).any() and not np.isnan(v_[ai]).any(), m_
+            base[m_] = (v_[hi].sum(1) - v_[ai].sum(1)) * poss / 100
+        gm = base.groupby("game_id").agg({"actual": "sum", "first_home": "first", "first_away": "first",
+                                          **{m_: "sum" for m_ in vecs}}).reset_index()
+        gm["season"] = SEASONS[t1]
+        g_rows.append(gm)
+    games_ = pd.concat(g_rows, ignore_index=True)
+    games_["home_team"] = [team_of_g.get((g_, p_), np.nan) for g_, p_ in zip(games_["game_id"], games_["first_home"])]
+    games_["away_team"] = [team_of_g.get((g_, p_), np.nan) for g_, p_ in zip(games_["game_id"], games_["first_away"])]
+    gm_models = ["Naive: last-season RAPM"] + list(models)
+    # Team-season: each game counts for both teams (home margin for the home team, minus it for the away team)
+    cols_ = ["actual"] + gm_models
+    both = pd.concat([games_[["season", "home_team"] + cols_].rename(columns={"home_team": "team"}),
+                      games_[["season", "away_team"] + cols_].rename(columns={"away_team": "team"})
+                      .assign(**{c_: -games_[c_] for c_ in cols_})])
+    assert both["team"].notna().all()
+    team_season_ = both.groupby(["season", "team"])[cols_].mean().reset_index()
+    print(f"\nGame results, out of sample ({games_['season'].nunique()} seasons, {len(games_)} games):")
+    print(game_metrics(games_, gm_models).round(3).to_string())
+    print(f"\nTeam-seasons, out of sample (mean margin per game, {len(team_season_)} team-seasons):")
+    print(game_metrics(team_season_, gm_models).drop(columns="intercept (home court)").round(3).to_string())
+    return games_, team_season_
+
+
+games, team_season = game_test(theta_next, ["RAPM only"] + list(NAMES3))
+
+
+#%%
+# ================= 12. PLAYER RANDOM EFFECT (permanent level mu_i) =================
+# Every model so far under-predicts how long stars stay good (section 11e: the theta forecast falls below the
+# model's own later estimates). One AR(1) with a common rho makes everyone revert to the same age path. Here each
+# player reverts toward his OWN level:
+#     theta_{t+1} = c + rho*theta_t + (1-rho)*mu_i + drift(age) + w,      mu_i ~ N(0, smu2), constant
+#     entry: theta_0 = prior mean + mu_i + x_0, x_0 ~ N(0, Pr) (rookies) or N(0, Pv) (2006-07 incumbents)
+# ASSUMPTIONS (flagged): mu has mean 0, is independent of the BPM gap, has the same variance for rookies and
+# incumbents, and does not depend on age. One new parameter; smu2 = 0 is the section 10/11 model (boundary: LR test
+# with the 50:50 chi2 mixture). Still linear Gaussian, so the Kalman filter is exact. WS dropped (section 11f).
+# Needs sections 2, 9, 10 and 11.
+RE_DIR = FIG_DIR / "random_effect"
+RE_DIR.mkdir(parents=True, exist_ok=True)
+RE_NAMES = {"RAPM only + RE": NAMES + ["log_smu2"], "RAPM+BPM + RE": NAMES + BPM3 + ["log_smu2"]}
+
+
+def as3(p_):
+    return {**p_, "rb": p_.get("rb", 0.0), "q": p_.get("q", 0.0)}
+
+
+# 12a. Checks: smu2 = 0 reproduces the earlier models exactly; the 4-D filter matches the dense filter
+np.testing.assert_allclose(kalman3(as3(P_), D), kalman(P_, D), rtol=1e-9)
+np.testing.assert_allclose(kalman3(P3["RAPM+BPM"], D), fits3["RAPM+BPM"]["loglik"], rtol=1e-9)
+for nm in (NAMES + BOTH3 + ["log_smu2"], NAMES + ["log_smu2"]):
+    chk_ = unpack3(np.array([X0_3[n] for n in nm]), nm)
+    np.testing.assert_allclose(kalman3(chk_, sub3), dense3(chk_, sub3, range(40)), rtol=1e-9)
+print("random-effect filter checks passed")
+
+#%%
+# 12b. Fits, LR tests, profile over smu2, recovery
+fits12 = {name: fit3(D, nm) for name, nm in RE_NAMES.items()}
+for name, f_ in fits12.items():
+    report(f_, name)
+P12 = {"RAPM only": as3(P_), "RAPM+BPM": P3["RAPM+BPM"], **{n: f_["p"] for n, f_ in fits12.items()}}
+for name, base_ll in [("RAPM only + RE", main["loglik"]), ("RAPM+BPM + RE", fits3["RAPM+BPM"]["loglik"])]:
+    lr_ = 2 * (fits12[name]["loglik"] - base_ll)
+    print(f"{name}: smu2 = {fits12[name]['p']['smu2']:.3f}, LR vs smu2 = 0: {lr_:.2f}, "
+          f"p (50:50 chi2 mixture) = {0.5 * stats.chi2.sf(max(lr_, 0), 1):.3g}")
+
+prof12 = []
+for name, nm in RE_NAMES.items():
+    for v_ in [0.0, 0.25, 0.5, 1.0, 2.0, 4.0]:
+        f_ = fit3(D, nm, se=False, fixed={"log_smu2": np.log(v_) if v_ > 0 else -30.0})
+        prof12.append({"model": name, "smu2": v_, "loglik": f_["loglik"],
+                       **{k: f_["p"][k] for k in ["rho", "tau2", "a0", "Pr", "mv", "Pv"]}})
+prof12 = pd.DataFrame(prof12)
+prof12["LR vs smu2=0"] = 2 * (prof12["loglik"] - prof12.groupby("model")["loglik"].transform("first"))
+print("\nProfile over smu2 (how rho, tau2 and the entry variances trade off against the permanent level):")
+print(prof12.round(3).to_string(index=False))
+
+rng = np.random.default_rng(9)
+rec12 = []
+nm_main = RE_NAMES["RAPM+BPM + RE"]
+for rep in range(3):
+    f_ = fit3(simulate3(P12["RAPM+BPM + RE"], D, rng), nm_main, se=(rep == 0))
+    rec12.append(f_["est"])
+    if rep == 0:
+        se12 = f_["se"]
+tru12 = fits12["RAPM+BPM + RE"]["est"]
+print("\nRecovery, RAPM+BPM + RE (3 reps):")
+print(pd.DataFrame({"true": tru12, "mean_est": pd.DataFrame(rec12).mean(), "sd_est": pd.DataFrame(rec12).std(),
+                    "se_rep0": se12, "(mean-true)/se": (pd.DataFrame(rec12).mean() - tru12) / se12}).round(3).to_string())
+
+KEY12 = ["c", "rho", "tau2", "sigma2", "k", "a0", "a1", "Pr", "mv", "Pv", "smu2", "m_b", "g_b", "om_b", "phi_b"]
+print("\nParameters (theta in RAPM points):")
+print(pd.DataFrame({n: {k: p_.get(k, np.nan) for k in KEY12} for n, p_ in P12.items()}).round(3).to_string())
+
+#%%
+# 12c. Diagnostics. A missing random effect shows up as positive autocorrelation of one-step errors at longer lags.
+# Step 0 (model-free): within-player correlation of RAPM at lags 1-5, seasons with >= 1,500 possessions on both
+# sides, observed vs leagues simulated from each model on the real panel structure. AR(1) only: keeps decaying;
+# random effect: levels off. FLAG: long lags exist only for long careers, which are selected on talent; the
+# simulated leagues keep the real cells but not that selection, so this is indicative only.
+def lag_corr_h(inn_, col, h):
+    x_ = inn_[["t", "i", col]].dropna()
+    z_ = x_.merge(x_.assign(t=x_["t"] + h).rename(columns={col: "prev"}), on=["t", "i"])
+    return z_[col].corr(z_["prev"])
+
+
+def rapm_lag_profile(y_, poss_, min_poss=1500, lags=range(1, 6)):
+    ok_ = ~np.isnan(y_) & (poss_ >= min_poss)
+    out = {}
+    for h in lags:
+        a_, b_ = y_[h:], y_[:-h]
+        both_ = ok_[h:] & ok_[:-h]
+        out[h] = np.corrcoef(a_[both_], b_[both_])[0, 1]
+    return pd.Series(out)
+
+
+INN12 = {n: (kalman(P_, D, keep=True)[1] if n == "RAPM only" else kalman3(p_, D, keep=True)[1]) for n, p_ in P12.items()}
+diag12 = {}
+for n, ii in INN12.items():
+    diag12[n] = {**{f"RAPM z autocorr, lag {h}": lag_corr_h(ii, "z", h) for h in (1, 2, 3)},
+                 "median filtered sd, first season": np.sqrt(ii.loc[ii["years_in"] == 0, "filt_var"]).median(),
+                 "median filtered sd, 3rd season": np.sqrt(ii.loc[ii["years_in"] == 2, "filt_var"]).median()}
+print("\nIn-sample diagnostics (|autocorr| > 0.03 is about 2 SE at lag 1; fewer pairs at longer lags):")
+print(pd.DataFrame(diag12).round(3).to_string())
+
+rng = np.random.default_rng(13)
+lagtab = {"Observed": rapm_lag_profile(D["y"], D["poss"])}
+for n in ["RAPM only", "RAPM only + RE", "RAPM+BPM", "RAPM+BPM + RE"]:
+    lagtab[n] = pd.concat([rapm_lag_profile(simulate3(P12[n], D, rng)["y"], D["poss"]) for _ in range(20)], axis=1).mean(1)
+print("\nStep 0: correlation of a player's RAPM across seasons by lag (>= 1,500 poss both seasons; models: mean of 20 leagues):")
+print(pd.DataFrame(lagtab).T.round(3).to_string())
+
+#%%
+# 12d. Out of sample: one-step RAPM forecasts and the game test (same folds as 11c)
+theta_next12 = {k: v for k, v in theta_next.items() if k[0] in ("RAPM only", "RAPM+BPM")}
+rows = [oos3[oos3["model"].isin(["RAPM only", "RAPM+BPM"])]]
+for t in range(MIN_TRAIN - 1, D["T"] - 1):
+    for name, nm in RE_NAMES.items():
+        pt = fit3(mask3(D, t), nm, se=False)["p"]
+        it = kalman3(pt, mask3(D, t + 1), keep=True)[1]
+        rows.append(it[(it["t"] == t + 1) & ~it["first_obs"]].assign(model=name))
+        theta_next12[(name, t + 1)] = it.loc[it["t"] == t + 1, ["i", "pred_theta"]]
+    print("done fold", SEASONS[t + 1])
+oos12 = pd.concat(rows, ignore_index=True)
+print("\nOut-of-sample one-step RAPM forecasts:")
+print(oos12.groupby("model").apply(lambda g: oos_metrics(g["y"], g["pred_y"], g["F"])).round(3).to_string())
+oos12["zz"] = (oos12["y"] - oos12["pred_y"]) / np.sqrt(oos12["F"])
+print("\nMean RAPM z by possessions (out of sample):")
+print(oos12.groupby(["model", pd.cut(oos12["poss"], [0, 300, 1000, 3000, 4500, 8000])], observed=True)["zz"]
+      .mean().unstack().round(2).to_string())
+games12, team_season12 = game_test(theta_next12, list(P12))
+
+#%%
+# 12e. Three seasons ahead, star trajectories in RAPM and in theta
+COLS12 = {"State-space (RAPM only)": MODEL_COL["State-space"], "State-space (RAPM+BPM)": "#9b59b6",
+          "State-space (RAPM only + RE)": "#17becf", "State-space (RAPM+BPM + RE)": "#c0392b",
+          BEST_OLS: MODEL_COL[BEST_OLS], "Observed": OBS_C}
+FILT12 = {n: {(D["players"][i], t): r_ for t, i, *r_ in
+              ii[["t", "i", "filt_theta", "filt_var"] + (["filt_mu", "filt_vmu", "filt_cmu"] if "filt_mu" in ii else [])]
+              .itertuples(index=False)} for n, ii in INN12.items()}
+
+
+def seg12(seg, starts, n):
+    f_ = np.array([FILT12[n][k] for k in starts])
+    out = {**seg, "m0": f_[:, 0], "v0": f_[:, 1]}
+    if f_.shape[1] == 5 and P12[n].get("smu2", 0) > 0:
+        out.update({"mu0": f_[:, 2], "vmu": f_[:, 3], "cmu": f_[:, 4]})
+    return out
+
+
+rng = np.random.default_rng(53)
+gen12 = {"State-space (RAPM only)": gen_3["State-space"], BEST_OLS: gen_3[BEST_OLS]}
+for n, p_ in P12.items():
+    if n != "RAPM only":
+        gen12[f"State-space ({n})"] = iterate_ss(seg12(seg_3, starts3, n), p_, R_CMP)[:, :, 2]
+(ggplot(attenuation_frame(seg_3["start_rapm"], y_3, gen12), aes("decile", "value", color="what"))
+ + geom_line(size=1) + geom_point(size=2.5) + scale_color_manual(values=COLS12)
+ + scale_x_continuous(breaks=list(range(1, 11)))
+ + labs(x="Decile of RAPM in season t (1 = worst, 10 = best)", y="Mean RAPM in season t+3", color="",
+        title="Attenuation: three seasons ahead, with and without the player random effect") + theme_bw()
+ + theme(figure_size=(10, 6), legend_position="bottom")
+ ).save(RE_DIR / "1_attenuation_3_ahead.png", dpi=150, verbose=False)
+start = seg_3["start_rapm"]
+top_, bot_ = start >= np.quantile(start, 0.9), start <= np.quantile(start, 0.1)
+print(f"\nThree seasons ahead, RAPM (positive bias = too pessimistic):")
+print(pd.DataFrame({m_: {"RMSE": np.sqrt(((y_3 - g_.mean(0)) ** 2).mean()),
+                         "bias top decile": (y_3[top_] - g_.mean(0)[top_]).mean(),
+                         "bias bottom decile": (y_3[bot_] - g_.mean(0)[bot_]).mean(),
+                         "p99 draws": np.quantile(g_, 0.99)} for m_, g_ in gen12.items()}).T.round(3).to_string())
+
+traj12 = [pd.DataFrame({"season": np.arange(H_TRAJ + 1), "what": "Observed",
+                        "value": np.r_[seg_4["start_rapm"][top4].mean(), seg_4["actual"][top4].mean(0)]})]
+th12 = []
+for n, p_ in P12.items():
+    sim = iterate_ss(seg12(seg_4, starts4, n), p_, R_CMP)
+    traj12.append(pd.DataFrame({"season": np.arange(H_TRAJ + 1), "what": f"State-space ({n})",
+                                "value": np.r_[seg_4["start_rapm"][top4].mean(), sim[:, top4].mean((0, 1))]}))
+    f_ = np.array([[FILT12[n][(p0, t0 + h)][0] for h in range(H_TRAJ + 1)] for p0, t0 in starts4])
+    mu_ = np.array([FILT12[n][k][2] if len(FILT12[n][k]) == 5 else 0.0 for k in starts4])
+    fc = np.empty_like(f_)
+    fc[:, 0] = f_[:, 0]
+    for h in range(1, H_TRAJ + 1):
+        fc[:, h] = p_["c"] + p_["rho"] * fc[:, h - 1] + (1 - p_["rho"]) * mu_ + age_drift(p_, ages4[:, h - 1])
+    for kind, arr in [("estimated (data up to that season)", f_), ("forecast from season t", fc)]:
+        th12.append(pd.DataFrame({"season": np.arange(H_TRAJ + 1), "what": f"State-space ({n})", "kind": kind,
+                                  "value": arr[top4].mean(0)}))
+traj12, th12 = pd.concat(traj12), pd.concat(th12)
+print(f"\nStars (top 10% of RAPM at t, n = {top4.sum()}), mean RAPM by season after t:")
+print(traj12.pivot(index="what", columns="season", values="value").round(2).to_string())
+print("\nStars, mean theta by season after t (forecast below estimated = the model expects stars to fade too fast):")
+print(th12.pivot_table(index=["what", "kind"], columns="season", values="value").round(2).to_string())
+(ggplot(traj12, aes("season", "value", color="what")) + geom_line(size=1) + geom_point(size=2.5)
+ + scale_color_manual(values=COLS12)
+ + labs(x="Seasons after season t", y="Mean RAPM", color="", title=f"Top 10% in season t, followed forward (n = {top4.sum()})")
+ + theme_bw() + theme(figure_size=(10, 6), legend_position="bottom")
+ ).save(RE_DIR / "2_star_trajectory_rapm.png", dpi=150, verbose=False)
+(ggplot(th12, aes("season", "value", color="what", linetype="kind")) + geom_line(size=1) + geom_point(size=2)
+ + scale_color_manual(values=COLS12)
+ + labs(x="Seasons after season t", y="Mean theta (RAPM points)", color="", linetype="",
+        title=f"Top 10% of RAPM in season t: theta estimated vs forecast (n = {top4.sum()})") + theme_bw()
+ + theme(figure_size=(10, 6.5), legend_position="bottom", legend_box="vertical")
+ ).save(RE_DIR / "3_star_trajectory_theta.png", dpi=150, verbose=False)
+
+#%%
+# 12f. Rookie prior and projected talent at age 25 (what a pick is worth). Mean and variance recursion of the
+# transition from entry, including the permanent level. INTERPRETATION for the simulation: mu_i is "potential",
+# fixed at entry; draft scouting would act on mu (not wired).
+def project(p_, entry_age, target=25):
+    m_ = np.array([p_["a0"] + p_["a1"] * (entry_age - 22), 0.0])
+    smu = p_.get("smu2", 0.0)
+    V = np.array([[p_["Pr"] + smu, smu], [smu, smu]])
+    Tm2 = np.array([[p_["rho"], 1 - p_["rho"]], [0.0, 1.0]])
+    for age_ in range(entry_age + 1, target + 1):
+        m_ = Tm2 @ m_ + np.array([p_["c"] + age_drift(p_, np.array([age_]))[0], 0.0])
+        V = Tm2 @ V @ Tm2.T + np.diag([p_["tau2"], 0.0])
+    return m_[0], np.sqrt(V[0, 0])
+
+
+prior12 = dict(P12)
+if "P_BC" in globals():
+    prior12["RAPM only, bias-corrected eta=2"] = P_BC
+rows_ = []
+for n, p_ in prior12.items():
+    for ea in (19, 20, 22):
+        m0_, s0_ = p_["a0"] + p_["a1"] * (ea - 22), np.sqrt(p_["Pr"] + p_.get("smu2", 0.0))
+        m25, s25 = project(p_, ea)
+        rows_.append({"model": n, "entry age": ea, "entry mean": m0_, "entry sd": s0_, "entry p99": m0_ + 2.3263 * s0_,
+                      "age-25 mean": m25, "age-25 sd": s25, "age-25 p90": m25 + 1.2816 * s25, "age-25 p99": m25 + 2.3263 * s25})
+proj12 = pd.DataFrame(rows_)
+print("\nRookie talent at entry and projected at age 25 (RAPM points; p90/p99 = the elite tail a top pick buys):")
+print(proj12.set_index(["entry age", "model"]).sort_index().round(2).to_string())
+dens12 = pd.concat([pd.DataFrame({"theta": grid_, "model": r_["model"],
+                                  "density": stats.norm.pdf(grid_, r_["age-25 mean"], r_["age-25 sd"])})
+                    for _, r_ in proj12[proj12["entry age"] == 20].iterrows()])
+(ggplot(dens12, aes("theta", "density", color="model")) + geom_line(size=1)
+ + labs(x="Projected talent at age 25 (RAPM points per 100 possessions)", y="Density", color="",
+        title="Entrant at age 20: projected talent at age 25") + theme_bw()
+ + theme(figure_size=(10, 6), legend_position="bottom")
+ ).save(RE_DIR / "4_projected_talent_age25.png", dpi=150, verbose=False)
+
+#%%
+# 12g. Test statistics (one-step out of sample; career continuation), as section 9
+rng = np.random.default_rng(59)
+o12 = {m_: g_.sort_values(["t", "i"]) for m_, g_ in oos12.groupby("model")}
+y_one12 = o12["RAPM only"]["y"].to_numpy()
+assert all(np.allclose(g_["y"].to_numpy(), y_one12) for g_ in o12.values())
+rep_one12 = {f"State-space ({m_})": g_["pred_y"].to_numpy()[None, :] + np.sqrt(g_["F"].to_numpy())[None, :]
+             * rng.standard_normal((R_CMP, len(g_))) for m_, g_ in o12.items()}
+rep_gen12 = {f"State-space ({n})": iterate_ss(seg12(seg_c, starts_c, n), p_, R_CMP)[:, mask_c] for n, p_ in P12.items()}
+srows, sobs, ptab12 = [], [], []
+for kind, y_, reps_ in [(PANELS[0], y_one12, rep_one12), (PANELS[1], y_gen, rep_gen12)]:
+    for sname, fn in STATS.items():
+        t_obs = fn(y_)
+        sobs.append({"kind": kind, "stat": sname, "value": t_obs})
+        for m_, r_ in reps_.items():
+            t_rep = np.array([fn(x_) for x_ in r_])
+            srows.append(pd.DataFrame({"kind": kind, "stat": sname, "model": m_, "value": t_rep}))
+            ptab12.append({"kind": kind, "stat": sname, "model": m_, "P(T(y_rep) >= T(y))": (t_rep >= t_obs).mean()})
+sr12, so12 = pd.concat(srows), pd.DataFrame(sobs)
+for d_ in (sr12, so12):
+    d_["stat"] = pd.Categorical(d_["stat"], list(STATS)); d_["kind"] = pd.Categorical(d_["kind"], PANELS)
+(ggplot(sr12, aes("value", fill="model"))
+ + geom_histogram(bins=25, alpha=0.45, position="identity", color="white", size=0.2)
+ + geom_vline(so12, aes(xintercept="value"), color=OBS_C, size=1)
+ + scale_fill_manual(values=COLS12) + facet_grid("kind ~ stat", scales="free")
+ + labs(x="Statistic value", y="Replicates", fill="", title="Test statistics: replicates per model vs observed (black line)")
+ + theme_bw() + theme(figure_size=(15, 6.5), legend_position="bottom")
+ ).save(RE_DIR / "5_test_statistics.png", dpi=150, verbose=False)
+print("\nP(T(y_rep) >= T(y)) by model (near 0 or 1 = misfit):")
+print(pd.DataFrame(ptab12).pivot_table(index=["kind", "stat"], columns="model", values="P(T(y_rep) >= T(y))",
+                                       observed=True).round(2).to_string())
+print("Figures in", RE_DIR.resolve())

@@ -15,7 +15,17 @@ SUBSTITUTIONS = {
     "enes freedom" : "enes kanter",
     "amare stoudemire" : "amar'e stoudemire",
     "nene hilario" : "nene",
-    "jose barea" : "jj barea"
+    "jose barea" : "jj barea",
+    # NBA stats name -> Basketball-Reference name (build_bpm_table.py)
+    "marcus morris sr" : "marcus morris",
+    "flip murray" : "ronald murray",
+    "jeffery taylor" : "jeff taylor",
+    "pooh jeter" : "eugene jeter",
+    "vitor faverani" : "vitor luiz faverani",
+    "michael sweetney" : "mike sweetney",
+    "slava medvedenko" : "stanislav medvedenko",
+    "sun sun" : "sun yue",
+    "vincent hunter" : "vince hunter",
 }
 
 

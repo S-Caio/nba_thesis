@@ -263,3 +263,129 @@ sensitivity check, not an estimated one.
   scenario.
 - `models/next_season_rapm.py` and the DARKO-based `lagged_ratings.csv` are now superseded; their CV numbers
   were flattered by DARKO's smoothing.
+
+## 10. Box-score ratings as a second measurement (2026-12-09)
+
+Data: Basketball-Reference advanced stats 2006-07 to 2017-18 (`data/raw/bball_ref_advanced/`), merged by
+`processing/build_box_table.py` into `data/processed/own_rapm_box_entries.csv` (5,666 / 5,670 player-seasons
+matched; traded players use the season-total row). **Heuristic (user-approved):** box-score values below 50
+possessions are treated as missing (not Gaussian there: BPM kurtosis 77, WS/48 18.7). Results barely move at
+cutoffs 0 and 150.
+
+RAPM stays the anchor of θ in every variant, so θ and the rookie prior are in RAPM points throughout:
+
+    RAPM_t = s·θ_t + s·u_t
+    BOX_t  = m + g·θ_t + b_i + e_t,   e_t ~ N(0, ω/poss),   b_i ~ N(0, φ²) constant per player,   corr(u, e) = r
+
+The **persistent gap b_i** is essential. Without it (BPM, first fit), θ absorbed the box score's player-type bias:
+RAPM one-step errors became autocorrelated within player (0.087, about 6 SE, vs 0.012), and intervals were too
+narrow. With b_i the autocorrelation is about 0. A correct filter has serially uncorrelated innovations, so this
+is the key specification check. A constant noise floor ω0 was dropped (LR 1.9).
+
+**r (within-season error correlation)** is peaked in the likelihood and recovered well on synthetic data, but
+on real data any r ≥ 0.1–0.2 brings back the RAPM error autocorrelation and shifts ρ, τ², σ² and k. Rule
+(user-approved): r is freed only if it is peaked, recovered and leaves the autocorrelations below 0.03. It fails
+the last condition for both BPM and WS, so **r = 0**, with r = 0.3 shown as a sensitivity.
+
+| (r = 0) | RAPM only | + BPM | + WS/48 |
+|---|---|---|---|
+| ρ / τ² | 0.916 / 1.21 | 0.897 / 1.55 | 0.842 / 2.04 |
+| σ² / k | 20,300 / 1,632 | 19,550 / 1,630 | 18,360 / 1,563 |
+| φ² (box-score units) | – | 1.08 | 7.02 (≈ 1.46 RAPM pts after dividing by g) |
+| OOS one-step RAPM RMSE / log score | 1.873 / −1.994 | **1.837 / −1.975** | 1.864 / −1.989 |
+| OOS PIT KS p | 0.008 | 0.68 | 0.93 |
+| median filtered SD, 1st / 3rd season | 1.82 / 1.52 | 1.32 / 1.10 | 1.48 / 1.22 |
+| 3-ahead RMSE / bias top decile | 1.987 / +0.32 | 1.976 / +0.42 | 2.052 / +0.69 (best OLS +0.79) |
+| rookie a0 / Pr (age 22) | −1.41 / 3.82 | −2.04 / 3.43 | −1.83 / 4.23 |
+| rookie p99 at age 20 | 2.80 | 2.14 | 2.73 |
+| selection check η=2: bias a0 / Pr | +0.68 / −0.32 (BPM run) | +0.45 / −0.49 | +0.60 / −0.74 (RAPM only: +0.79 / −0.55) |
+
+Reading:
+- **BPM** forecasts RAPM best and cuts uncertainty most. It lowers the rookie mean by 0.6 and shrinks the
+  rookie right tail (p99 at age 20: 2.80 → 2.14).
+- **WS/48** helps less out of sample. It lowers the rookie mean by 0.3–0.4 and slightly widens the prior, so
+  the tail is about unchanged. But **it brings back much of the 3-seasons-ahead attenuation for stars** (top
+  decile +0.69, close to OLS). This is driven by lower persistence (ρ 0.84, τ² 2.0).
+  **Hypothesis, untested:** WS/48 has a team component (DWS from team defence, credit tied to team wins). It is
+  semi-persistent: it lasts while a player stays with a team and resets on a trade. It is neither i.i.d. noise
+  nor a constant b_i, so the model reads it as talent shocks that decay.
+- Neither box score fixes the minutes-selection bias. Both reduce the rookie-mean bias somewhat; neither fixes
+  the variance.
+- Figures: `results/state_space_calibration/ws48/` (attenuation in RAPM and WS units, rookie prior).
+  Logs: `results/state_space_bpm_run_22384516.log`, `results/state_space_ws_run_22386285.log`.
+  The script now contains the WS variant. The BPM variant was the same code with BPM in place of WS (and ω0,
+  later dropped).
+- The exports (2b) still come from the RAPM-only model. Which model to adopt is an open decision.
+
+### 10b. All three measurements and the external game test (section 11, SLURM 22388358)
+
+RAPM + BPM + WS/48: each box score has its own persistent gap. The two gaps are correlated (rb = 0.53) and so
+are the season errors (q = 0.80, i.e. they share the box score). This was user-approved. Without these
+correlations the box score would be counted twice. A general batched filter (`kalman3`) reproduces the RAPM+WS
+model exactly and matches a dense filter. Recovery is within about 1.4 SE.
+
+| | RAPM only | +BPM | +WS | +BPM+WS |
+|---|---|---|---|---|
+| ρ / τ² | 0.916 / 1.21 | 0.897 / 1.55 | 0.842 / 2.04 | 0.902 / 1.48 |
+| OOS one-step RAPM RMSE | 1.873 | **1.837** | 1.864 | 1.842 |
+| **Games (10,829, unseen seasons): corr / slope** | 0.381 / 0.93 | **0.397** / 0.85 | 0.385 / 0.83 | 0.396 / 0.84 |
+| **Team-seasons (270): R² / slope** | 0.620 / 1.00 | **0.667** / 0.91 | 0.619 / 0.87 | 0.659 / 0.90 |
+| Stars, mean RAPM at t+4 (observed 2.22) | 1.50 | 1.29 | 0.99 | 1.32 |
+| Stars, θ forecast from t vs later estimate, gap at t+4 | 0.60 | 0.84 | 1.09 | 0.82 |
+| rookie a0 / Pr; p99 at age 20 | −1.41 / 3.82; 2.80 | −2.04 / 3.43; 2.14 | −1.83 / 4.23; 2.73 | −2.05 / 3.37; 2.09 |
+
+**Game test (11f).** A game's predicted margin is the sum of each lineup's θ belief entering the season (data
+and parameters up to the previous season), weighted by stint possessions. Benchmark: last season's raw RAPM
+(games corr 0.343, team R² 0.53).
+- BPM adds real information about winning: team-season R² goes from 0.62 to 0.67.
+- **WS/48 adds nothing**, alone or on top of BPM. A WS-informed θ is not a better measure of winning impact.
+- The slope is ≈ 1 only for RAPM-only. The box-score models' θ spreads teams about 10–15% too far apart.
+
+**Stars in θ units (`ws48/8_star_trajectory_theta.png`).** In every model the θ forecast from season t falls
+below the model's own later θ estimates. Under a correct model they would agree on average, so this is a
+misspecification signal in θ itself. It is largest with WS. The WS model's good attenuation in WS units comes
+from b_i carrying the stars' persistence, not from θ.
+**Hypothesis:** a single ρ is too little persistence for stars. Some players' talent is more stable than the
+common AR(1) allows, which points toward heterogeneity in level or persistence (the player random effect
+rejected in §3).
+
+**Test statistics (`ws48/6_test_statistics_all.png`).** No model reproduces the skew or p99 in career
+continuation. BPM slightly improves the one-step skew and p99.
+
+## 11. Player random effect μ_i (section 12, SLURM 22391761, 2026-12-09)
+Model: θ_{t+1} = c + ρθ_t + (1−ρ)μ_i + drift(age) + w, with μ_i ~ N(0, σ_μ²). At entry θ_0 = prior + μ_i + x_0.
+One new parameter. The filter is still the exact linear Kalman filter, with state (θ, μ, b_BPM). Checks: with
+σ_μ² = 0 it reproduces the earlier log-likelihoods, and it matches a dense 4-D filter. Figures are in
+`results/state_space_calibration/random_effect/`.
+
+| | RAPM only | RAPM only + RE | RAPM+BPM | RAPM+BPM + RE |
+|---|---|---|---|---|
+| loglik | −11135.1 | −11132.5 | −22442.2 | −22434.1 |
+| LR vs σ_μ²=0 (50:50 mixture p) | | 5.26 (0.011) | | 16.08 (3e-5) |
+| σ_μ² | 0 | 2.39 | 0 | 2.30 |
+| ρ | 0.916 | 0.838 | 0.897 | 0.835 |
+| τ² | 1.21 | 1.35 | 1.55 | 1.57 |
+| Pr (non-permanent entry variance) | 3.82 | 1.20 | 3.43 | 1.24 |
+| OOS RAPM RMSE / KS p | 1.873 / 0.008 | 1.871 / 0.001 | 1.837 / 0.68 | 1.830 / 0.72 |
+| Game test: team-season R² / slope | 0.620 / 1.00 | 0.619 / 1.01 | 0.667 / 0.91 | 0.671 / 0.93 |
+| Stars: θ estimate − forecast at t+4 | 0.60 | 0.60 | 0.84 | 0.80 |
+| Stars: simulated RAPM at t+4 (obs 2.22) | 1.52 | 1.51 | 1.28 | 1.35 |
+
+- **Identified, but weakly.** The profile peaks near σ_μ² = 2 and collapses at 4, where Pr hits 0. Recovery of
+  log σ_μ² is −1.4 SE (3 reps), with a large spread across reps. μ mainly re-splits the entry variance:
+  Pr + σ_μ² stays about 3.5–3.8. Most of the variance at entry is now "permanent", and ρ drops to compensate.
+- **It does not fix star persistence.** The θ forecast-vs-estimate gap and the simulated star RAPM path are
+  essentially unchanged. A faster reversion (lower ρ) toward a shrunk μ̂ gives the same forecast as a slower
+  reversion toward the common mean.
+- **Step 0 (lag correlations of RAPM, at least 1,500 possessions):** observed 0.42, 0.35, 0.34, 0.31, 0.27.
+  Every model overpredicts lags 1–2 (0.46–0.50) and matches lags 4–5. The RE barely changes the profile.
+  This is indicative only, because long lags exist only for survivors.
+- **Everything else is neutral:** innovation autocorrelation at lags 1–3, 3-ahead attenuation, the game test
+  (+0.004 R²), and the rookie projection at age 25 (the RE lowers the mean slightly and widens the SD slightly).
+- **Leading alternative explanation for the star gap (not tested):** survivorship. The star panel (`starts4`)
+  keeps only players observed at t through t+4, and staying in the rotation depends on recent performance.
+  Survivors are therefore those with positive θ shocks, so their later estimates exceed any unconditional
+  forecast. The out-of-sample mean z of +0.3 at 4,500+ possessions in every model is the same signature. This
+  is the minutes-selection issue of §6, not a missing persistence term.
+
+Decision pending (user): the RE is statistically significant but changes no substantive output.
