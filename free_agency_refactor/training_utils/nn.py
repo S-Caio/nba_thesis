@@ -41,7 +41,7 @@ TEAM_SCALING = {
     "rating_history": (0.0, 5.0),           # sd ~3.9
     "relative_team_strength": (0.0, 5.0),   # team belief sum minus league mean
     "my_team_avg_age": (26.0, 2.0),         # mean ~26, sd ~1
-    "n_players_team": (0.0, 10.0),
+    "n_players_team": (0.0, float(_CFG.players_per_team)),
     "team_salary": (0.0, _CFG.salary_cap),  # $M -> share of the cap
     "cap_projection": (0.0, _CFG.salary_cap),
     "standing": (0.0, _CFG.n_teams),        # rank -> share of the league

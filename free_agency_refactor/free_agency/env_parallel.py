@@ -79,7 +79,7 @@ class FreeAgencyEnv(ParallelEnv):
                 "my_team_rating" : Box(low = -np.inf, high = np.inf, shape = (1, ), dtype = np.float32),
                 "relative_team_strength" : Box(low = -np.inf, high = np.inf, shape = (1, ), dtype = np.float32),
                 "my_team_avg_age" : Box(low = 18, high = 40, shape = (1,), dtype = np.float32),
-                "n_players_team" : Box(low = 0, high = 10, shape = (1,), dtype = np.int8),
+                "n_players_team" : Box(low = 0, high = self.config.players_per_team, shape = (1,), dtype = np.int8),
                 "n_players_team_relative" : Box(low = -np.inf, high = np.inf, shape = (1,), dtype = np.float32),
                 "win_pct": Box(low=0, high=1, shape=(1,), dtype=np.float32),
                 "team_salary" : Box(low = 0, high = np.inf, shape = (1,), dtype = np.float32),          # payroll, $M
@@ -191,7 +191,8 @@ class FreeAgencyEnv(ParallelEnv):
         return observations, infos
 
     def _league_ready(self):
-        min_players = self.config.players_per_team - 1
+        # 2026-12-11: free agency ends when every roster is full (the league has exactly as many players as slots)
+        min_players = self.config.players_per_team
 
         for team in self.possible_agents:
             if roster_size(self.league, team) < min_players:
@@ -366,7 +367,7 @@ class FreeAgencyEnv(ParallelEnv):
         # Exits are scored on the season just played: on the belief updated with this season's RAPM (as the exit
         # model was fit, on filtered talent), before players age and contracts run down
         observe_season(self.league)
-        retire_idx = pick_retirees(self.league, n_to_retire=self.config.n_new_entrants_per_season)
+        retire_idx = pick_retirees(self.league)
         player_update(self.league)
         contract_update(self.league)
         rebuild_rosters(self.league, self.config)

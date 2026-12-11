@@ -1,6 +1,6 @@
 # Free-agency environment: record of changes, reasons and open choices
 
-Last updated: 2026-12-04. Covers one working session on the environment (`free_agency/`), the policy network
+Last updated: 2026-12-11 (latest: section 10; SESSION LOG of 2026-12-11: section 11). Sections 1–8 cover one working session on the environment (`free_agency/`), the policy network
 (`training_utils/nn.py`) and training readiness (`train_parallel.py`).
 
 Status at the end of the session:
@@ -527,3 +527,279 @@ Your decision: the env returns real units, and all scaling lives in the network 
     count seasons, so season dependence would likely grow. It is history-dependent by design, and needs a stateful
     module and sequence batching.
   - **Cost of switching:** delete the two keys from the observation and `TEAM_KEYS`, then retrain.
+
+## 10. New league structure: random effect, 15 slots, no unsigned pool, elastic replacement (2026-12-11)
+These are user decisions. The talent-model side is in STATE_SPACE_RECORD §15.
+
+### 10.1 Changes
+- **Talent model** (`useful_objects/talent_model.py`). Model C: (θ, μ) with a permanent level μ.
+  - New player columns: MU (true μ), BELIEF_MU, BELIEF_MU_VAR, BELIEF_COV. All are hidden from agents
+    (`OBS_PLAYER_COLS` is unchanged).
+  - A belief is the tuple (m, mm, v, vm, cv), in `BELIEF_COLS` order.
+  - Entrants come from three priors: drafted rookies, undrafted replacement players (new, `sample_undrafted`), and
+    initial veterans.
+  - The veterans' warm start is one pseudo-measurement of θ. HEURISTIC; it is the old warm start when σ_μ² = 0.
+  - `draft_value` uses the expected path with true μ (perfect scouting, as before).
+- **Roster size and league size** (`constants.py`).
+  - `players_per_team = ROSTER_SLOTS = 15`.
+  - `n_players = n_teams × players_per_team = 450`: no unsigned pool.
+  - `n_free_agents` is still 240 (450 − 7·30), so the action space is unchanged.
+  - The initial endowment is 7 players a team; the other 240 start as free agents.
+- **Lineups.** The best lineup is the 10 old weights padded with five zeros. The worst lineup is that one reversed over
+  all 15 slots, so the five best-believed players sit. Interpolated lineups (0 < w < 1) give every slot some minutes;
+  only w = 0 and w = 1 bench five players.
+- **Exits** (`player_lifecycle.pick_retirees`, `utils.exit_risk`).
+  - Each player exits independently with probability equal to his risk (Bernoulli draws), so the count varies.
+  - The risk is scored on the belief centred on the possession-weighted mean belief of players who played, as the
+    exit model is now fitted.
+  - Every player is under contract at season end (this is asserted), so the old collapse_years = 0 extrapolation is
+    gone.
+- **Elastic replacement** (`churn_player_pool`).
+  - 60 players are drafted every season.
+  - More than 60 exits: the extra rows get undrafted replacement players, who enter as free agents with pick 61.
+  - Fewer than 60 exits: the draftees also replace the lowest-belief free agents, who leave the league. The pool stays
+    at exactly 450.
+  - `state.turnover_log` holds the counts.
+- **Free agency ends only when every roster is full** (`contracts.make_action_mask_free_agency`, `env._league_ready`).
+  - Pass is allowed only when a team's roster is full, or when no signing is legal.
+  - HEURISTIC: second-round draft rights lapse once the holder's roster is full. Without this, a pick nobody may sign
+    could leave a team that must fill its roster with no legal move.
+- `nn.py`: `n_players_team` is scaled by 15.
+- **Old checkpoints no longer load**: the roster observation now has 15 rows.
+
+### 10.2 Checks
+- **Smoke test** (`~/scratch_talent_diag/smoke_new_env.py`). Random legal actions, full episodes. Invariants hold:
+  - 450 players;
+  - every roster exactly 15 when free agency ends;
+  - nobody unsigned at season end;
+  - valid belief covariances.
+
+  Free agency takes 11–15 rounds. A 10-season episode takes about 1 s.
+- **Steady state** (`steady_state_random.py`, `analyse_ss.py ss_new_out _new`). 200 episodes × 30 seasons with
+  RANDOM legal actions; the trained policy cannot run here. Filtered belief of players who played, compared with the
+  data's league of all players who played (474 a season). Data θ_filt is from model C.
+
+| | Data, all who played | Env, seasons 0–2 | Env, seasons 20–29 | (old env §9, seasons 20–29, vs data top 300) |
+|---|---|---|---|---|
+| mean / p10 / p90 | −0.15 / −2.17 / 2.38 | −0.07 / −2.39 / 2.41 | 0.00 / −2.29 / 2.47 | 0.76 / −1.52 / 3.19 (data 0.37 / −1.94 / 2.93) |
+| SD | 1.86 | 1.89 | 1.89 | 2.06 |
+| mean age; share ≤23 / ≥32 | 27.0; 0.23 / 0.16 | 27.2; 0.21 / 0.16 | 27.2; 0.20 / 0.15 | 27.8; 0.20 / 0.19 |
+| belief by age 23–25 / 26–29 / 30–32 / 33+ | −0.36 / 0.22 / 0.18 / 0.02 | −0.18 / 0.14 / 0.12 / 0.02 | −0.25 / 0.25 / 0.41 / 0.32 | |
+| rookie gap | −1.21 | −1.30 | −1.36 | |
+| leave rate; mean belief of leavers | 0.18; −0.99 | 0.13; −1.01 | 0.13; −0.82 | |
+
+- **The level is close to stationary.**
+  - The mean belief drifts +0.07 over 29 seasons and is flat after about season 10. The old environment drifted
+    +0.33 among players who played.
+  - True θ: −0.07 → +0.03.
+  - Spread, age structure and rookie gap match the data closely.
+- **Turnover.**
+  - About 60 exits a season (13%), with about 3 undrafted entrants and about 2.5 forced-out free agents.
+  - The data's 18% includes temporary gaps (about 15 returnees a season, roughly 3%).
+- **Mean true μ rises from 0.00 to 0.31 by season 15, then holds.** Exits select on a belief that includes μ, so
+  low-μ players leave. This is the random effect's main consequence in the simulation.
+- **Remaining gap: old players are still too good.** At 30–32 and 33+ the beliefs are about +0.25 to +0.30 above the
+  data, far less than the old environment's +1.37 at 33+.
+- **Caveat.** Under random actions all 450 players play (no bench). A trained policy that benches players would
+  change who is observed and how exits select.
+
+### 10.3 Not done
+- No training run on the new environment yet.
+- Eval and plot scripts in `eval_scripts/` may assume 10 slots or the old `pick_retirees` signature; not checked.
+- `env.py` (legacy) and `free_agency/tests/` were not updated (the tests were already out of date).
+
+### 10.4 Warm vs cold start; drafted-only rookie ages; cuts (2026-12-11)
+Runs: `steady_state_random.py ... warm|cold` and `compare_warm_cold.py` (200 episodes × 30 seasons each, random legal
+actions). Both use the new rookie age sampler, fitted on drafted rookies only (STATE_SPACE_RECORD §15).
+- **Cold start.** Diagnostic only: the initial veterans' belief is the veteran prior itself.
+  - At season 0, cold gives a compressed belief spread (SD 1.56 vs 1.92) and a larger belief error (RMSE 1.75 vs 1.35).
+  - By season 3 the two runs are identical, and seasons 20–28 are identical on every measure.
+  - The warm start only matters for the first two or three seasons. There, a cold start makes all initial veterans
+    look the same in season 0's free agency (belief = mv), so agents would sign them blind. The warm start stays.
+- **Drafted-only rookie ages bring back a level drift.**
+  - Mean belief among players who played goes from −0.09 to +0.13 by season 10, then holds at about +0.15 (data
+    −0.15). With the old rookie ages it went from −0.07 to 0.00.
+  - The league is younger than the data: mean age 26.6 against 27.0.
+  - Cause: the entry mix. The environment drafts 60 a season into 450 (13%). Exits average about 55, so undrafted
+    replacements almost never enter (about 1 a season) and about 6 free agents are forced out instead.
+  - The data have about 54 drafted (11%) and 23 undrafted (5%, mean entry age 24.6) a season among about 474, plus
+    about 15 returnees.
+  - The old age sampler (every first season) had mixed those older entrants into the "rookie" ages.
+  - Not fixed: a decision for the user (e.g. a smaller draft so that undrafted entrants fill more).
+- **Cuts.** The first-round cut rule (`find_cuttable_player` / `cut_player`) is unchanged. It almost never triggers:
+  0.2 a season in season 0, about 0.01 afterwards. By the draft, expiring contracts have already freed roster spots.
+
+### 10.5 Correction to 10.4: random lineups, not the draft, caused the low exits (2026-12-11)
+The runs in 10.3–10.4 also chose the lineup at random, as a mix of the best and worst weights. On average that spreads
+minutes almost evenly and ignores belief: corr(belief, poss) is 0.04, against 0.52 in the data. The centred belief
+used by the exit logit then sits about 0.9 above the data's (median θ_c −0.13 vs −0.99), so exit risk falls from 0.157
+to 0.123. Shifting θ_c down by that gap restores 0.155.
+Rerun: `steady_state_random.py 50 <seed> ss_best_out/... warm best 10` (the coach always plays MODEL_BEST_LINEUP,
+contract actions random), 200 episodes × 10 seasons. Environment season t is compared with data season 2006-07 + t.
+
+| | env, best lineup (seasons 0–9) | data (2006-07 to 2015-16) |
+|---|---|---|
+| Exits a season | 73–85 | 53–84 (permanent last season) |
+| Undrafted entrants a season | 13–25 | about 23 |
+| Forced-out free agents | about 0 | none |
+| Players who played | 300 (slots 11–15 have weight 0) | 441–492 |
+| corr(belief, poss) among those who played | 0.65–0.72 | 0.52 |
+| Mean belief among those who played | 0.80, 0.65, 0.58, then 0.55–0.63 | top 300 by poss: 0.27–0.47 |
+| Mean age among those who played | 27.5 → 26.6 | top 300: 27.0–27.5 |
+
+- The exit count and the entry mix now match the data. The draft-size question in 10.4 came from random lineups and is withdrawn.
+- New issues:
+  - 150 rostered players a season get no possessions. About 31 of the roughly 77 exits are among them, scored on a
+    belief with no new measurement, and the exit logit was fitted only on players who played.
+  - Players who played sit about 0.3–0.5 above the data's top 300 from season 0 on. This is a level gap, not a drift.
+    A likely cause: the environment hands out minutes strictly by belief rank, while real minutes follow belief less
+    closely. Not verified.
+  - The league gets younger over the first four seasons.
+
+### 10.6 Lineup weights fitted for 15 slots (2026-12-11)
+`initial_code/models/fit_lineup_weights.py` computes the season-level mean share of team minutes by within-team rank
+(season_minute_files, 2006-07 to 2017-18, 360 team-seasons). It keeps the top 15 and renormalises: ranks 16+ hold 1.4%.
+- Minutes per game: 33.6, 30.7, 27.9, 25.4, 22.7, 19.9, 17.4, 15.0, 12.5, 10.1, 8.1, 6.4, 4.8, 3.3, 2.2.
+  - Sum: exactly 240.
+  - Every one of the 21 LINEUP_OPTIONS sums to 240, as does `effective_lineup` on a short roster.
+  - The weights are stable by season, with mild flattening after 2014.
+- They replace the per-game medians for 10 slots (38, …, 5, then zeros). A slot is a season-long role; the per-game
+  rank reshuffles from game to game. Side effect: the top of the curve is flatter, since rank 1 falls from 38 to 33.6,
+  so stars weigh less in team strength and the best-vs-worst tanking range narrows.
+- Check: best lineup, random contracts, 200 episodes × 10 seasons; env season t vs data 2006-07 + t
+  (`ss_best15_out`).
+
+| | env | data |
+|---|---|---|
+| Players who played | 450 | 441–492 |
+| Possessions per team-season | 38,130 | 37,734 (the 2011-12 lockout lowers it) |
+| Possessions p10/p25/p50/p75/p90 | 528/1012/2388/4036/4870 | 224/845/2315/3870/4865 |
+| Exits a season | 66–74 | 53–84 |
+| Undrafted entrants | 7–14 | about 23 |
+| Mean belief, players who played | −0.09 → 0.00 | 0.04, then −0.07 to −0.19 |
+| Possession-weighted mean belief | 0.79–0.93 | 0.43–0.56 |
+| corr(belief, poss) | 0.78–0.85 | 0.49 |
+| Mean age | 27.0 → 26.1 | 26.9–27.2 |
+
+- Remaining gaps:
+  - Minutes follow belief too closely, because slots are assigned strictly by belief rank. The centring mean of the
+    exit logit is therefore about 0.35 too high, and centred beliefs are about 0.3 too low.
+  - The league gets younger, by 0.9 years over 10 seasons.
+  - Undrafted entry is about half the data's.
+  - Belief level drifts up about 0.1 over 10 seasons, while the data drift down about 0.2.
+
+### 10.7 PENDING (user: "don't do it for now"): game-model scale (2026-12-11)
+The environment plays games with P(A wins) = logistic(r_A − r_B), r = lineup weights · TRUE θ, so the scale is β = 1.
+The team-win calibration (STATE_SPACE_RECORD §16, `initial_code/models/team_win_calibration.py`) prefers
+β ≈ 0.77 (SE 0.02), with a calibration slope of about 0.84, so the environment's win mapping looks about 30% too steep.
+**Caveat:** that β was estimated on FILTERED beliefs (posterior means θ_filt, and θ_pred), with real minutes as weights.
+The simulation's games are powered by TRUE θ. True θ is more dispersed than posterior means, so β on true θ is not
+identified by this check; with posterior means it is if anything understated, though team averaging over about 15
+players dilutes the difference. Before adopting a β, check it in the simulation itself: regress simulated wins on
+team ratings built from the environment's BELIEFS, and compare the result with this β.
+
+### 10.8 Draft board: rank of μ + rank of youth (2026-12-11, user decision)
+`player_lifecycle.scouting_score(mu, age) = rankdata(mu) + rankdata(-age)`; the highest score is picked first. It replaces
+`draft_value`, the discounted expected path of TRUE θ, which was perfect scouting including the rookie's transitory form.
+Flagged HEURISTIC in the code: equal weights, μ known exactly. User: "keep it simple, go with the ranks for now".
+
+Check (`~/scratch_talent_diag/draft_check.py`, 100 drafts, 6,000 rookies; best lineup, random contracts):
+
+| Spearman with pick number | new | old (draft_value) | data (drafted 2006+, n = 612) |
+|---|---|---|---|
+| μ | −0.70 (true) | −0.84 | −0.04 (filtered, final belief) |
+| Entry age | +0.68 | +0.18 | +0.54 |
+| θ at entry | −0.44 (true) | −0.91 | peak θ_filt −0.31, career-mean θ_filt −0.19 |
+
+Mean entry age by pick band (1–5, 6–14, 15–30, 31–45, 46–60): env 20.1, 20.9, 21.7, 22.5, 23.5. The data have 20.6,
+21.2, 21.8, then 22.9 for picks 31–60. The age gradient now matches; the old board had almost none.
+The talent columns are NOT comparable as they stand: the env uses true μ/θ, while the data use shrunk filtered beliefs.
+Filtered μ among drafted players has SD 0.72, against a prior SD of 1.44.
+
+**How to calibrate it later (not done):**
+1. Add scouting noise and a weight:
+   `score = rank(mu + e) + w * rank(-age)`, with `e ~ N(0, s²)`, or the model-based version
+   `draft_value(a0 + a1(age−22) + mu_hat, mu_hat, age)` with `mu_hat = mu + e`, where only s is free.
+2. Estimate (s, w) by indirect inference. Run the environment and compute, on the env's FILTERED beliefs and on the
+   same sample (drafted players, beliefs after their last observed season), the statistics computed on the data:
+   - Spearman(pick, filtered μ);
+   - Spearman(pick, peak θ_filt);
+   - Spearman(pick, age);
+   - mean θ_filt by pick band.
+   Then pick (s, w) so the two sets match. Compare filtered with filtered only; comparing true with filtered confounds
+   shrinkage with scouting quality.
+3. Caveat: in the data, high picks get minutes almost regardless of performance (Spearman(pick, career possessions)
+   −0.53). That makes them better measured and longer-lived. The environment gives minutes by belief, and a rookie's
+   belief is the age prior, so pick position does not affect minutes there. That channel would bias the matching,
+   so restrict the data statistics to players with enough possessions, or add minutes as a matched statistic.
+
+## 11. Session log, 2026-12-11: everything done, where it is, what is open
+Nothing is committed: everything below is in the working tree on top of commit cf5ea38. Model-side results are in
+STATE_SPACE_RECORD §14–17.
+
+### 11.1 Accomplished
+| # | What | Where recorded |
+|---|---|---|
+| 1 | Joint exit + talent estimation assessed: two-step is adequate (attenuation about 6%) | SSR §17a |
+| 2 | Real RAPM tube (p10/p50/p90) and p90/p50 by season | SSR §17c |
+| 3 | Simulated vs real roll-forward tube from 2006-07 (talent-rank possessions, recentred, match the data) | SSR §14 |
+| 4 | Old environment's long-run state measured against the data (league too good, old players too good, two-thirds of exits were unplayed unsigned players) | §10.2 (table; those runs used random lineups, see §10.5) |
+| 5 | log(poss) as a second measurement: fitted and rejected | SSR §17b |
+| 6 | **Adopted model C**: split entry priors (drafted / undrafted) + player random effect μ, exact 2-D filter; exports, refits (exit model, contract table and forests), backups | SSR §15 |
+| 7 | **Exit logit on the centred belief** (belief minus the season's possession-weighted mean over players who played) | SSR §15, §10.1 |
+| 8 | **Elastic replacement**: Bernoulli exits; 60 draftees always enter; undrafted replacement players fill any extra exits; the lowest-belief free agents are forced out if exits < 60 | §10.1 |
+| 9 | **No unsigned pool**: 15 roster slots, league = 15 × 30 = 450, free agency ends only when every roster is full; second-round rights lapse when the holder's roster is full | §10.1 |
+| 10 | 2-D talent model in the environment (θ, μ, 5-column belief) and a warm start for initial veterans by one pseudo-measurement | §10.1, §10.4 |
+| 11 | Warm vs cold start: identical from season 3; warm kept | §10.4 |
+| 12 | Rookie ages fitted on drafted rookies only; undrafted entry ages fitted (mean right, shape rejected) | SSR §15, §16 |
+| 13 | Correction: the low exit count (~55) was caused by random lineups, not the draft; the draft-size question is withdrawn | §10.5 |
+| 14 | **Lineup weights fitted for 15 slots** from season-level minute shares; every option sums to 240 minutes | §10.6 |
+| 15 | Season-aligned check (env season t vs data 2006-07 + t, 10-season episodes): exits, possessions and belief level match | §10.6 |
+| 16 | Team-win calibration of θ: ranking good, environment's win scale about 30% too steep (β ≈ 0.77 on filtered beliefs) | SSR §16, §10.7 |
+| 17 | **Draft board** = rank(μ) + rank(youth); the age gradient now matches the data | §10.8 |
+
+### 11.2 Files
+- **New code**
+  - `initial_code/models/state_space_re.py` (model C, exports, entry-age samplers)
+  - `initial_code/models/sim_cohort_tube.py`
+  - `initial_code/models/fit_lineup_weights.py`
+  - `initial_code/models/team_win_calibration.py`
+- **Changed code**
+  - `free_agency/`: `constants.py`, `state.py`, `utils.py`, `player_lifecycle.py`, `contracts.py`, `env_parallel.py`,
+    `useful_objects/talent_model.py`
+  - `training_utils/nn.py`
+  - `initial_code/`: `processing/build_exit_table.py`, `processing/build_contract_table.py`,
+    `models/player_exit_model.py`, `models/state_space_rating.py` (`EXPORT = False`), `models/fit_primitives.py`
+    (no longer writes the rookie ages)
+- **Refitted or new artefacts**
+  - `samplers/talent_model/state_space_params.json`
+  - `samplers/player_exit_model/*.joblib`
+  - contract forests and preprocessing JSONs
+  - `samplers/primitives/rookie_age_distribution.json`, `undrafted_age_distribution.json`
+  - `initial_code/data/processed/theta_filtered.csv`, `exit_model_data.csv`, `contract_data_merged_cleaned.csv`
+- **Results**
+  - `initial_code/results/rapm_distribution/`
+  - `initial_code/results/team_win_calibration/`
+  - `initial_code/results/lineup_weights.json`
+- **Backups** of the RAPM-only versions: listed in SSR §15. The old rookie ages are in
+  `rookie_age_distribution_all_first_seasons_backup.json`.
+- **Scratch diagnostics** (outside the repo) in `~/scratch_talent_diag/`:
+  - `steady_state_random.py` (args: n_eps seed out warm|cold random|best n_seasons)
+  - `analyse_ss.py`, `compare_warm_cold.py`, `smoke_new_env.py`, `draft_check.py`
+  - outputs `ss_*_out/`
+
+### 11.3 Pending decisions (user)
+- Game-model scale β (about 0.77 instead of 1, and possibly home court): "don't do it for now" (§10.7).
+- Draft board calibration: scouting noise and age weight, by indirect inference on filtered beliefs (§10.8).
+- Undrafted entry ages: keep the lognormal, or switch to the empirical distribution (SSR §16).
+
+### 11.4 Known gaps and loose ends (not requested yet)
+- **Minutes follow belief too closely**: corr(belief, poss) 0.78–0.85 in the env vs 0.49 in the data. The exit logit's
+  centring mean is about 0.35 too high (§10.6).
+- **The league gets younger**: −0.9 years over 10 seasons. Undrafted entry is about half the data's (§10.6).
+- **Slight level drift**: about +0.1 over 10 seasons, while the data drift down about 0.2 (§10.6).
+- `initial_code/models/sim_cohort_tube.py` is BROKEN: it was written for the old 1-D talent_model API.
+- `eval_scripts/` may assume 10 slots or the old `pick_retirees` signature. Legacy `env.py` and `free_agency/tests/`
+  are outdated.
+- OOS and calibration checks for model C were not run (SSR §15).
+- **No training run on the new environment yet.** Old checkpoints no longer load: the observation changed.

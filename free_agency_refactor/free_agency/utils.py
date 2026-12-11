@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import joblib
-from .constants import BELIEF, AGE, CONTRACT_LEN, IS_ROOKIE
+from .constants import BELIEF, AGE, CONTRACT_LEN, IS_ROOKIE, SEASON_POSS
 import os
 from pathlib import Path
 
@@ -15,12 +15,20 @@ _exit_builder = joblib.load(_EXIT_DIR / "exit_feature_builder.joblib")
 
 def exit_risk(players: np.ndarray) -> np.ndarray:
     """P(this is the player's last NBA season), one value per row of state.players.
-    Uses the league's BELIEF, as the model was fit: on filtered theta (E[theta | RAPM up to this season]).
-    Call it after player_lifecycle.observe_season, so the belief includes the season just played.
+    Uses the league's BELIEF, as the model was fit: on filtered theta (E[theta | RAPM up to this season]), CENTRED on
+    the season's possession-weighted mean belief over players who played (initial_code/processing/build_exit_table.py,
+    theta_c). Call it after player_lifecycle.observe_season and before possessions are reset, so the belief includes
+    the season just played and SEASON_POSS holds this season's possessions.
     Scoring on true theta instead made exits select too hard on talent and the league's talent drift
     upward over the episode (ENV_RECORD section 9)."""
+    poss = players[:, SEASON_POSS]
+    played = poss > 0
+    league_mean = np.average(players[played, BELIEF], weights=poss[played])
+    # With no unsigned pool every player is under contract during the season, so collapse_years is in the data's
+    # range (1-5); 0 would be an extrapolation of the exit model.
+    assert np.all(players[:, CONTRACT_LEN] >= 1), "a player without a contract at season end"
     raw = pd.DataFrame({
-        "theta": players[:, BELIEF],
+        "theta": players[:, BELIEF] - league_mean,
         "AGE": players[:, AGE],
         "collapse_years": players[:, CONTRACT_LEN],
         "is_rookie": players[:, IS_ROOKIE].astype(int),

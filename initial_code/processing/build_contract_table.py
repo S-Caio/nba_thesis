@@ -197,8 +197,14 @@ with open("../data/processed/state_space_params.json") as f:
     ssp = json.load(f)
 no_theta = merged["theta_pred"].isna() & merged["age"].notna()
 assert merged.loc[no_theta, "is_rookie"].all(), "a veteran without a theta row"
-merged.loc[no_theta, "theta_pred"] = ssp["a0"] + ssp["a1"] * (merged.loc[no_theta, "age"] - 22)
-merged.loc[no_theta, "P_pred"] = ssp["Pr"]
+# state_space_re.py (2026-12-11): separate priors for drafted rookies and undrafted entrants, plus the random effect's
+# variance smu2 (the prior of theta_0 is m_g(age) + mu_i + x_0).
+ud = no_theta & (merged["draft_number"] == 61)
+dr = no_theta & ~ud
+merged.loc[dr, "theta_pred"] = ssp["a0"] + ssp["a1"] * (merged.loc[dr, "age"] - 22)
+merged.loc[dr, "P_pred"] = ssp["Pr"] + ssp["smu2"]
+merged.loc[ud, "theta_pred"] = ssp["u0"] + ssp["u1"] * (merged.loc[ud, "age"] - 22)
+merged.loc[ud, "P_pred"] = ssp["Pu"] + ssp["smu2"]
 print(f"theta_pred from the rookie prior (no filter row yet): {no_theta.sum()} rows")
 
 #%%

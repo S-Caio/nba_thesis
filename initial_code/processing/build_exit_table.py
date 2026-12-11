@@ -28,6 +28,18 @@ exit_table = exit_table.merge(theta[["player_id", "season", "theta_filt", "P_fil
                               on=["player_id", "season"], how="left", validate="one_to_one")
 assert exit_table["theta_filt"].notna().all()
 
+# League-relative talent (user decision 2026-12-11): theta_c = theta_filt minus the season's POSSESSION-WEIGHTED mean
+# theta_filt over all players who played. The exit model is fitted on theta_c; the simulation centres its belief
+# the same way (free_agency/utils.exit_risk). Computed on the full RAPM table (incl. the 3 rows without a name).
+all_played = pd.read_csv("../data/processed/own_rapm_entries.csv")[["player_id", "season", "possessions"]]
+all_played["season"] = all_played["season"].str[:4].astype(int)
+all_played = all_played.merge(theta[["player_id", "season", "theta_filt"]], on=["player_id", "season"],
+                              how="left", validate="one_to_one")
+assert all_played["theta_filt"].notna().all()
+league_mean = all_played.groupby("season").apply(lambda g: np.average(g["theta_filt"], weights=g["possessions"]))
+print("Possession-weighted league mean of theta_filt by season:\n", league_mean.round(3))
+exit_table["theta_c"] = exit_table["theta_filt"] - exit_table["season"].map(league_mean)
+
 contracts = pd.read_csv("../data/processed/contract_data_merged_cleaned.csv")
 contracts = contracts[["season", "player", "collapse_years", "salary_category", "is_rookie"]]
 

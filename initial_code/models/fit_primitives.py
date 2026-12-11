@@ -125,7 +125,9 @@ rookie_ages = rookies["AGE"].dropna().to_numpy()
 age_dist = AgeDistribution.fit(rookie_ages, min_age=19)
 print("Rookies -> mu:", age_dist.mu, "sigma:", age_dist.sigma)
 plot_age_fit(rookie_ages, age_dist, "Rookie age distribution comparison")
-age_dist.save(f"{SAMPLER_DIR}/primitives/rookie_age_distribution.json")
+# Since 2026-12-11 the rookie age sampler is fitted in state_space_re.py on DRAFTED rookies only (the simulation's
+# draftees); this fit (every first season, undrafted and returnees included) is kept for comparison, not saved.
+# age_dist.save(f"{SAMPLER_DIR}/primitives/rookie_age_distribution.json")
 
 vet_ages = vets["AGE"].to_numpy()
 vet_age_distribution = AgeDistribution.fit(vet_ages, min_age=19)

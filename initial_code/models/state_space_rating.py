@@ -368,16 +368,21 @@ t_idx, i_idx = np.nonzero(~np.isnan(G["theta_pred"]))
 theta_grid = pd.DataFrame({"player_id": D_ext["players"][i_idx], "season": np.array(SEASONS_EXT)[t_idx],
                            "age": D_ext["age"][t_idx, i_idx], "observed": ~np.isnan(D_ext["y"][t_idx, i_idx]),
                            **{k: v[t_idx, i_idx] for k, v in G.items()}})
-theta_grid.to_csv("../data/processed/theta_filtered.csv", index=False)
+# Exports are written by state_space_re.py since 2026-12-11 (split entry priors + random effect, record section 15).
+# Set EXPORT = True only to restore the RAPM-only exports.
+EXPORT = False
+if EXPORT:
+    theta_grid.to_csv("../data/processed/theta_filtered.csv", index=False)
 # P0: typical uncertainty about an established veteran = median filtered variance in observed seasons from the
 # 3rd season after entry on. The simulation uses it to give its initial veterans a belief as if the league had
 # watched them for years (HEURISTIC: avoids starting with no information about anyone).
 years_in = theta_grid.groupby("player_id").cumcount()
 P0 = float(theta_grid.loc[theta_grid["observed"] & (years_in >= 2), "P_filt"].median())
 print(f"P0 (median filtered variance, observed seasons 3+ after entry) = {P0:.3f}")
-with open("../data/processed/state_space_params.json", "w") as f:
-    json.dump({**{k: float(v) for k, v in P_.items()}, "P0_vet_belief": P0}, f, indent=2)
-print(f"Saved theta_filtered.csv ({len(theta_grid)} player-seasons) and state_space_params.json")
+if EXPORT:
+    with open("../data/processed/state_space_params.json", "w") as f:
+        json.dump({**{k: float(v) for k, v in P_.items()}, "P0_vet_belief": P0}, f, indent=2)
+print(f"Exports written: {EXPORT} (theta_filtered.csv, state_space_params.json)")
 
 # Checks: the grid matches the one-step diagnostics on observed seasons; missed seasons follow the transition
 _, inn_chk = kalman(P_, D, keep=True)

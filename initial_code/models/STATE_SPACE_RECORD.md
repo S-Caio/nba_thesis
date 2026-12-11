@@ -1,6 +1,6 @@
 # State-space talent model: record of decisions, results and limitations
 
-Last updated: 2026-12-11 (current state and decision log: §13; league roll-forward check: §14). Code: `initial_code/models/state_space_rating.py` (sections 1–11) and `initial_code/models/sim_cohort_tube.py` (§14).
+Last updated: 2026-12-11 (decision log: §13; roll-forward check: §14; ADOPTED MODEL: §15; team-win calibration: §16; session log: §17). Code: `initial_code/models/state_space_re.py` (adopted model and exports), `initial_code/models/state_space_rating.py` (RAPM-only benchmarks and checks, exports switched off), `initial_code/models/sim_cohort_tube.py` (§14; BROKEN since the 2-D talent_model, see ENV_RECORD §11), `initial_code/models/team_win_calibration.py` (§16).
 Data: `initial_code/data/processed/own_rapm_entries.csv`, built by `initial_code/processing/build_own_rapm.py`.
 Full run: `sbatch` job running `python -u state_space_rating.py` from `initial_code/models/` (partition `all`,
 4 CPUs, 16 GB). It takes about 6 minutes. The reference run is SLURM job 22135145, completed 2026-12-02, exit 0,
@@ -260,7 +260,7 @@ sensitivity check, not an estimated one.
 | Draft pick in the rookie prior, to calibrate scouting noise σ_scout | the pick explains **0.6%** of rookie talent variance; implied σ_scout SD 24.5 | Top picks are not better as rookies (year 0: picks 1–3 average −0.59 vs −0.43 for picks 31–60) but are by year 4 (+1.51 vs +0.41) and enter younger (20.6 vs 22.9). Pick value runs through age and development. **Parked** until the simulation wiring. |
 | Two-component mixture for entry talent (rookies and veterans) | +2.9 log-likelihood for 6 parameters; AIC 22300 vs 22294; parameters differ wildly across 5 starting points | Not identified; the skew is explained by minutes. Code removed. |
 | Minutes as a second linear measurement, log MPG = α + β·θ + e | rookie variance 3.8 → 15.9, τ² doubled, RAPM down-weighted | MPG vs talent is a hockey stick (about 15 MPG for all below-average players, rising and capping at about 34–38 MPG above), so a linear link redefines talent as playing time. Code removed. |
-| Possessions as a predictor in the θ transition (θ_{t+1} = … + β·poss_t) | not fitted | Beyond the reasons in §6 (the estimated β mostly captures selection, it would extrapolate to w = 0, and agents could exploit the loop): (a) **it would confound the tanking diagnostic**: a tank lineup would also develop the weak players, so tanking for the draft and tanking for development could not be separated; (b) **the environment's possession levels are not the NBA's**: every rostered player gets minutes in every game (the minimum slot weight is 5 MPG, `MODEL_BEST_LINEUP` in constants.py; no DNPs, and empty slots pass their minutes on). Because β·poss shifts the mean, the level matters, and possessions would rise along an episode. Minutes shares do not avoid this, because the environment's shares are never 0. Also, a steady +β·poss works like a player random effect, which left the star gap unchanged (§11), and the survivorship part of the gap (§12) depends on shocks after t, which no predictor at t can capture. |
+| Possessions as a predictor in the θ transition (θ_{t+1} = … + β·poss_t) | not fitted | Beyond the reasons in §6 (the estimated β mostly captures selection, it would extrapolate to w = 0, and agents could exploit the loop): (a) **it would confound the tanking diagnostic**: a tank lineup would also develop the weak players, so tanking for the draft and tanking for development could not be separated; (b) **the environment's possession levels are not the NBA's**: every rostered player gets minutes in every game (the minimum slot weight is 5 MPG, `MODEL_BEST_LINEUP` in constants.py; no DNPs, and empty slots pass their minutes on) [2026-12-11: now 15 slots fitted from season-level minutes, minimum 2.2 MPG, ENV_RECORD §10.6]. Because β·poss shifts the mean, the level matters, and possessions would rise along an episode. Minutes shares do not avoid this, because the environment's shares are never 0. Also, a steady +β·poss works like a player random effect, which left the star gap unchanged (§11), and the survivorship part of the gap (§12) depends on shocks after t, which no predictor at t can capture. |
 | Potential / lognormal scale (the user's hand-tuned model) | not fitted | The user chose simplicity. A fat tail would need an approximate filter, and its size drives the tanking results. |
 | Age spline (5 df) in the transition | AIC 22295.1 vs 22294.2 | No gain; the quadratic is kept. The code stays as a benchmark. |
 
@@ -667,3 +667,148 @@ quantile lies inside the 2.5–97.5% range of the 200 simulated leagues.
   - Parameters are the naive fit, not the bias-corrected ones (§6).
   - Exits are scored on the belief (ENV_RECORD §9.3, V1).
   - Being consistent with the data at η = 2 does not identify η.
+
+## 15. Adopted model: split entry priors + player random effect (2026-12-11, user decision)
+**Model C** (`models/state_space_re.py`). It is the RAPM-only model plus two additions:
+- separate entry priors for drafted rookies, a0 + a1(age−22) with variance Pr, and undrafted entrants,
+  u0 + u1(age−22) with variance Pu;
+- the random effect of §11: θ' = c + ρθ + (1−ρ)μ_i + drift + w, with θ₀ = prior + μ_i + x₀ and μ_i ~ N(0, σ_μ²).
+
+The state is (θ, μ) and the filter is exact.
+
+Models compared (same data; A = §4, B = split priors only):
+
+| | A | B | **C (adopted)** |
+|---|---|---|---|
+| loglik | −11135.1 | −11131.4 | −11129.1 |
+| LR test | | vs A: 7.4 (3 df), p = 0.06 | vs B: 4.6, p = 0.016 (50:50 mixture) |
+| ρ / τ² | 0.916 / 1.21 | 0.914 / 1.22 | 0.850 / 1.34 |
+| drafted rookie: a0 / a1 / Pr | −1.41 / 0.16 / 3.82 | −1.40 / 0.10 / 4.09 | −1.46 / 0.09 / 1.84 |
+| undrafted: u0 / u1 / Pu | (pooled with drafted) | −1.99 / 0.35 / 1.53 | −2.15 / 0.38 / 0 (boundary) |
+| σ_μ² | | | 2.07 |
+| drafted at 20: mean / total SD / p99 | −1.74 / 1.95 / 2.80 | −1.59 / 2.02 / 3.12 | −1.64 / 1.98 / 2.95 |
+| lag-1 innovation autocorrelation | 0.012 | 0.011 | 0.010 |
+
+- **Split priors.** The pooled prior mixed two groups:
+  - the rookie age slope falls from 0.16 to 0.10;
+  - undrafted entrants improve steeply with entry age (u1 = 0.38 a year), as older undrafted entrants are largely
+    international veterans;
+  - there are 258 undrafted entrants against 639 drafted rookies.
+  - The filtered θ of undrafted entrants (−1.00 in their first season) cannot be read as replacement level: with a
+    median of 322 possessions their belief barely leaves the prior. Their prior has to be estimated in the likelihood.
+- **Weaknesses of μ_i, as in §11.**
+  - The profile is flat for σ_μ² between 1 and 3 (within 1 loglik point), and the fit collapses toward Pr = 0 at 4.
+  - Pu sits at its boundary (0), so the Hessian is singular. SEs use a pseudo-inverse, and Pu's SE is meaningless.
+  - Recovery (5 reps): every parameter is within about 1 SE except log Pr, which hits its boundary in some reps.
+- **μ_i does not increase simulated star persistence.** Generative check: 50 synthetic panels on the real panel
+  structure; stars are the top 10% of RAPM among players with ≥1,500 possessions.
+
+  | | lag-1 / lag-5 RAPM correlation (≥1,500 poss) | Star RAPM at t / t+4 |
+  |---|---|---|
+  | real | 0.420 / 0.270 | 4.47 / 2.06 |
+  | A | 0.468 / 0.299 | 4.00 / 1.13 |
+  | C | 0.463 / 0.291 | 3.96 / 1.05 |
+
+  All models trail the real stars by about 1 point at t+4. Part of that is selection the check leaves out: the
+  synthetic panels keep the real possessions and observation pattern, unlinked to simulated talent (§12).
+- **Adopted by the user's decision despite D7.** In the simulation, μ_i makes part of talent permanent and
+  exits select on it (see ENV_RECORD §10).
+
+**Exports** (all written by `state_space_re.py`; `state_space_rating.py` has `EXPORT = False`):
+- `theta_filtered.csv` gains `mu_filt`, `Pmu_filt`, `cov_filt` and `group`.
+- `state_space_params.json` is written and copied to `free_agency/samplers/talent_model/`.
+- `samplers/primitives/undrafted_age_distribution.json`: the age sampler for undrafted entrants.
+- Warm start for initial veterans (HEURISTIC). Element-wise medians of the filtered 2×2 covariance are not a valid
+  posterior of the veteran prior: the smallest eigenvalue of prior − S is −0.045. So the simulation uses ONE
+  pseudo-measurement of θ, whose noise makes the posterior variance of θ equal P0 = 2.175 (the median of
+  established veterans). The belief about μ then follows from the filter.
+
+**Downstream refits:**
+- **Exit model.** It is fitted on θ_c = θ_filt minus the season's possession-weighted mean θ_filt over all players
+  who played (that mean is 0.45–0.58 by season). The θ coefficient is about −0.40 per point; mean risk 0.157. Out of
+  fold: log loss 0.342 (theta set) and 0.447 for the base rate. Files: `build_exit_table.py`, `player_exit_model.py`.
+- **Contract table and both contract forests.** In the contract table, rookies with no filter row get the drafted
+  prior or the undrafted prior, with variance + σ_μ².
+
+**Backups of the RAPM-only versions:**
+- `data/processed/*_rapm_only_backup.*`;
+- `samplers/player_exit_model/backup_rapm_only_uncentred/`;
+- `samplers/backup_rapm_only_contracts/`;
+- `samplers/talent_model/state_space_params_rapm_only_backup.json`.
+
+**Not done:**
+- The OOS and calibration checks (§6, §8) for model C. In §11 the random effect left them unchanged.
+- (Done 2026-12-11.) The rookie age sampler is now fitted in `state_space_re.py` on drafted rookies only (median 22.0,
+  σ 0.076; the old fit on every first season gave 22.7, σ 0.107). `fit_primitives.py` no longer writes it; the old
+  file is backed up as `rookie_age_distribution_all_first_seasons_backup.json`. Effect on the simulation: ENV_RECORD §10.4.
+
+## 16. Team-win calibration of θ, and the undrafted entry-age fit (2026-12-11)
+`team_win_calibration.py` → `results/team_win_calibration/`. Team rating r = Σ (player's share of team minutes) × θ,
+using real minutes. Expected wins use the environment's game model unchanged, P(A wins) = logistic(r_A − r_B), over
+each team's real schedule.
+
+| | θ_pred (entering season, out of sample, 2007-08 on) | θ_filt (after season, in sample) |
+|---|---|---|
+| corr(expected, actual wins) | 0.81 | 0.94 |
+| RMSE, wins | 7.9 | 4.8 |
+| Binomial noise floor | 4.0 | 3.9 |
+| Calibration slope (actual on expected) | 0.81 (SE 0.03) | 0.84 (SE 0.02) |
+| SD of expected wins / actual wins | 12.8 / 12.9 | 14.3 / 12.7 |
+| Game-level logit scale β (environment fixes β = 1) | 0.75 (SE 0.02) | 0.77 (SE 0.02) |
+| RMSE with fitted β | 7.6 | 4.3 |
+
+- **Ranking works.** Out of sample, θ beats last season's wins (corr 0.61, RMSE 11.3) by a wide margin. In sample,
+  the fit is close to the binomial floor, partly by construction: RAPM is fitted on these games' margins.
+- **The environment's win mapping is too steep.** A rating gap moves win probability about 30% more than in the
+  data. β is about 0.75–0.77 and the calibration slope about 0.8 on both versions, so this is not an artefact of
+  in-sample fitting.
+- Caveats:
+  - Games in the environment use true θ, which is more dispersed than posterior means. The environment's win spread
+    is therefore, if anything, wider still. β on true θ is not identified here, but should be close, since team
+    ratings average out individual errors.
+  - Home court: the logit intercept is 0.43–0.45 (home teams win 61%). The environment has none; this barely
+    matters for season totals.
+- Not changed (user, 2026-12-11: "don't do it for now"; logged as pending in ENV_RECORD §10.7). NOTE: β here is
+  estimated on FILTERED beliefs (posterior means), whereas the simulation's games are powered by TRUE θ, so it does
+  not transfer one-for-one.
+
+**Undrafted entry ages** (`undrafted_age_distribution.json`, fitted in §15 on 258 undrafted entrants and already
+used by the environment's replacement players):
+- The mean and SD match the data: 24.63 / 2.27 against 24.64 / 2.38.
+- The shape is wrong (pooled χ², p ≈ 4e-10). The data peak sharply at 23–24 (52% of entrants; the lognormal puts
+  32% there) and have a thin tail of 30+ veterans (11 players against about 6 expected).
+- Since the mean is right, league age is unaffected. The empirical distribution would be the simple alternative.
+
+## 17. Session log, 2026-12-11: results not recorded elsewhere
+**(a) Joint estimation of the exit and talent models: not needed.** Question: should the exit model and the state-space
+model be estimated jointly, in Stan or by MLE? Answer: two-step.
+- Diagnostic: refit the exit logit with θ_filt × P_filt. If exits depend on the belief (MAR), the slope should not
+  change with P_filt; if they depend on true θ (MNAR), it should flatten as P_filt grows.
+  - Slope by P_filt quartile: −0.56, −0.36, −0.28, 0.00.
+  - The P_filt main effect is +1.95, mostly minutes confounding: low-minute players are both uncertain and likely to leave.
+- Implied attenuation if exits ran on true θ: about 6%.
+- Conclusion: two-step estimation is adequate. A grid-filter joint MLE (θ scalar, so a point-mass filter would be
+  exact enough) was planned but not built.
+
+**(b) Possessions as a second measurement, log(poss_t) = δ0 + δθ θ_t + δage age_t + η_t: rejected.**
+- θ was redefined as playing time: τ² 4.07, Pr 26.4, rookie p99 7.88, and θ explains 78% of the log-possession variance.
+- The MPG hockey stick of §7 (approaches rejected) reappears.
+- Innovation autocorrelation: 0.139 for log poss, 0.066 for RAPM.
+- Out of sample it is worse: next-season RAPM RMSE 2.020 against 1.873 for the RAPM-only model, and 1.891 even when
+  conditioning on the next season's possessions.
+
+**(c) RAPM distribution of the real league** (`results/rapm_distribution/`): tube plots of the median, p10 and p90 by
+season, and p90/p50, for players who played. The simulated-vs-real roll-forward is in §14.
+
+**(d) Normalisation fact used throughout.** The own-RAPM ridge solution has an unweighted mean of exactly 0 each season.
+The possession-weighted mean is about +0.5 (0.49–0.59): minutes follow talent. The exit logit's centring (§15) builds
+on this.
+
+**(e) Filtered μ in the data rises** among players who played, from 0.026 (2006-07) to 0.185 (2017-18): exits select on μ.
+
+**(f) Team-win calibration and undrafted entry ages:** §16. The game-model scale is pending (ENV_RECORD §10.7).
+
+**(g) Draft data facts** (drafted 2006+, n = 612; ENV_RECORD §10.8).
+- Spearman with pick: filtered μ −0.04, peak θ_filt −0.31, career-mean θ_filt −0.19, career possessions −0.53,
+  entry age +0.54.
+- Filtered μ among drafted players has SD 0.72, against a prior SD of 1.44 (heavy shrinkage).

@@ -20,3 +20,6 @@ __pycache__/
 
 # Raw play-by-play (re-downloadable, large)
 initial_code/data/raw/pbp/
+
+# Parquet data (large, regenerable)
+*.parquet

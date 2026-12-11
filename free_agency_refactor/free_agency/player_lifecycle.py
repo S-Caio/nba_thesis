@@ -12,7 +12,7 @@ import numpy as np
 from scipy import stats
 
 from .constants import (LeagueConfig, RATING, TEAM, AGE, DRAFT_PICK_NUMBER, IS_ROOKIE, CONTRACT_LEN, SALARY,
-                        BELIEF, BELIEF_VAR, SEASON_POSS, POSS_PER_TEAM_GAME)
+                        BELIEF, BELIEF_VAR, SEASON_POSS, POSS_PER_TEAM_GAME, MU, BELIEF_COLS, BIRD_TEAM)
 from .state import LeagueState, _generate_players, RATING_LOC, RATING_SHAPE, POTENTIAL_SHAPE
 from .rosters import get_team_counts
 from .parameters import ParameterHolder
@@ -30,15 +30,16 @@ def observe_season(state: LeagueState) -> None:
     so this runs before pick_retirees; player_update (aging etc.) runs after it."""
     p = state.players
     played = p[:, SEASON_POSS] > 0
-    p[played, BELIEF], p[played, BELIEF_VAR], _ = talent_model.measure_and_update(
-        p[played, RATING], p[played, BELIEF], p[played, BELIEF_VAR], p[played, SEASON_POSS], np.random)
+    belief, _ = talent_model.measure_and_update(p[played, RATING], *p[played][:, BELIEF_COLS].T,
+                                                p[played, SEASON_POSS], np.random)
+    p[np.ix_(played, BELIEF_COLS)] = np.column_stack(belief)
 
 
 def player_update(state: LeagueState) -> None:
     """Season -> next season, for every player (after observe_season and pick_retirees):
       1. the rookie flag is cleared for players who played;
       2. age + 1;
-      3. true talent evolves (state-space transition, at the new age);
+      3. true talent evolves (state-space transition, at the new age, toward the player's permanent level MU);
       4. the belief is carried into the new season (Kalman prediction).
 
     IMPORTANT: `.copy()` is required for the ages: `state.players[:, AGE]` is a view.
@@ -51,8 +52,8 @@ def player_update(state: LeagueState) -> None:
 
     age_new = p[:, AGE].copy() + 1
     p[:, AGE] = age_new
-    p[:, RATING] = talent_model.evolve(p[:, RATING], age_new, np.random)
-    p[:, BELIEF], p[:, BELIEF_VAR] = talent_model.predict_belief(p[:, BELIEF], p[:, BELIEF_VAR], age_new)
+    p[:, RATING] = talent_model.evolve(p[:, RATING], p[:, MU], age_new, np.random)
+    p[:, BELIEF_COLS] = np.column_stack(talent_model.predict_belief(*p[:, BELIEF_COLS].T, age_new))
 
 
 def accumulate_possessions(state: LeagueState, games_in_chunk: np.ndarray) -> None:
@@ -76,53 +77,49 @@ def new_entrants(n_new_players: int,
     )
     return entrants[np.argsort(-entrants[:, RATING])]
 
-def draft_value(ratings: np.ndarray, ages: np.ndarray,
-                gamma: float = 0.9, horizon: int = 12) -> np.ndarray:
-    """
-    sum_{h<horizon} gamma^h E[theta_{t+h} | theta_t, age]: the player's expected true-talent path under the
-    fitted state-space transition (c + rho*theta + age drift), discounted. Additive in theta, so the age
-    (growth) effect has the right sign for negative ratings too.
-    HEURISTIC: gamma and horizon are not estimated; retirement risk is ignored.
-    """
-    m = np.asarray(ratings, dtype=float)
-    ages = np.asarray(ages, dtype=float)
-    value = m.copy()
-    for h in range(1, horizon):
-        m, _ = talent_model.predict_belief(m, np.zeros_like(m), ages + h)   # mean step = E[theta' | theta]
-        value += gamma ** h * m
-    return value
+def scouting_score(mus: np.ndarray, ages: np.ndarray) -> np.ndarray:
+    """Draft board: rank of the permanent level mu (higher is better) plus rank of youth (younger is better); the
+    draft takes the highest score first. Ties (integer ages) get average ranks.
+    HEURISTIC (user decision, 2026-12-11: "keep it simple, go with the ranks for now"): equal weights on talent and
+    youth are not estimated, and mu is known exactly (no scouting noise). In the data, draft position is driven
+    strongly by age (Spearman +0.54, younger earlier) and only weakly by talent (Spearman with filtered mu -0.04,
+    with peak theta -0.31), so an exact-mu draft is likely more informative than the real one.
+    Replaced draft_value (discounted expected path of TRUE theta = perfect scouting incl. the rookie's transitory
+    form). Future calibration: ENV_RECORD section 10.8."""
+    return stats.rankdata(mus) + stats.rankdata(-np.asarray(ages, dtype=float))
 
-def pick_retirees(state: LeagueState, n_to_retire: int = 60) -> np.ndarray:
-    """Rows of the players who exit, drawn without replacement with weights proportional to exit risk.
+def pick_retirees(state: LeagueState) -> np.ndarray:
+    """Rows of the players who exit: each player independently with probability = his exit risk (2026-12-11; the
+    number of exits varies by season). Must be called on the state of the season just played, BEFORE
+    player_update / contract_update: the exit model predicts "season t was the last" from age, talent, contract
+    years left and rookie status AT t."""
+    return np.flatnonzero(np.random.random(len(state.players)) < exit_risk(state.players))
 
-    Must be called on the state of the season just played, BEFORE player_update / contract_update: the exit
-    model predicts "season t was the last" from age, talent, contract years left and rookie status AT t.
+def churn_player_pool(state: LeagueState, config: LeagueConfig, retire_idx: np.ndarray) -> np.ndarray:
+    """Replace the exits (rows `retire_idx`, from pick_retirees) with new players, keeping the league at exactly
+    n_players. Called after contract_update, so expired contracts are already free agents.
 
-    HEURISTIC: players unsigned for the whole season have collapse_years = 0, outside the training data (1-5);
-    the model's extrapolation (mean risk ~0.55) is used as is.
-    APPROXIMATION: exactly n_to_retire players exit (risk used as sampling weight, not as a probability)."""
-    scores = exit_risk(state.players)
-    probs = scores / scores.sum()
-    return np.random.choice(len(state.players), size=n_to_retire, p=probs, replace=False)
-
-def churn_player_pool(state: LeagueState, retire_idx: np.ndarray) -> np.ndarray:
-    """
-    Replace the retirees (rows `retire_idx`, from pick_retirees) in-place with freshly generated rookies.
-
-    Returns the array indices of the newly inserted rookies -- the same
-    indices the retirees occupied, since insertion overwrites those rows
-    directly. A separate step (assign_rookie_draft) decides which teams
-    those rookies go to; this function only concerns itself with pool
-    turnover, not team assignment.
-
-    Note: there's no meaningful "just delete the retirees" step separate
-    from insertion -- retirees' data isn't preserved anywhere, so removal
-    and replacement happen as one vectorized write.
-    """
-    entrants = new_entrants(n_new_players=len(retire_idx))
-    state.players[retire_idx] = entrants
-    state.draft_rights[retire_idx] = 0   # the rows now hold new people
-    return retire_idx
+    Elastic replacement pool (2026-12-11):
+      - every season n_new_entrants_per_season (60) players are drafted;
+      - more exits than that: the extra rows get UNDRAFTED replacement players (state_space_re.py's undrafted
+        prior), who enter as ordinary free agents;
+      - fewer exits: the draftees also replace the lowest-belief free agents, who leave the league.
+    Returns the rows of the draftees (for assign_rookie_draft). Rows are overwritten in place."""
+    n_draft = config.n_new_entrants_per_season
+    rows = np.asarray(retire_idx, dtype=np.int64)
+    if len(rows) < n_draft:
+        fa = np.setdiff1d(np.flatnonzero(state.players[:, TEAM] == 0), rows)
+        n_extra = n_draft - len(rows)
+        assert len(fa) >= n_extra, "not enough free agents to make room for the draft"
+        worst = fa[np.argsort(state.players[fa, BELIEF], kind="stable")[:n_extra]]
+        rows = np.r_[rows, worst]
+    draft_rows, undrafted_rows = rows[:n_draft], rows[n_draft:]
+    state.players[draft_rows] = new_entrants(n_draft, type="rookie")
+    state.players[undrafted_rows] = _generate_players(len(undrafted_rows), type="undrafted")
+    state.draft_rights[rows] = 0   # the rows now hold new people
+    state.turnover_log = {"exits": len(retire_idx), "undrafted": len(undrafted_rows),
+                          "forced_out": max(0, n_draft - len(retire_idx))}
+    return draft_rows
 
 
 def find_cuttable_player(state: LeagueState, config: LeagueConfig, agent: str) -> int | None:
@@ -186,10 +183,9 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
     # rookie_ratings = state.players[rookie_idx, RATING]
     # # sorted_rookie_idx = rookie_idx[np.argsort(-rookie_ratings)]
 
-    # Use proxy for ratings + years of growth left
-    rookie_value = draft_value(state.players[rookie_idx, RATING],
-                           state.players[rookie_idx, AGE])
-    sorted_rookie_idx = rookie_idx[np.argsort(-rookie_value)]
+    # Scouting signal: rank of mu + rank of youth (scouting_score)
+    rookie_value = scouting_score(state.players[rookie_idx, MU], state.players[rookie_idx, AGE])
+    sorted_rookie_idx = rookie_idx[np.argsort(-rookie_value, kind="stable")]
 
     n_rookies = len(sorted_rookie_idx)
     team_counts = get_team_counts(state, config)
@@ -250,6 +246,6 @@ def run_rookie_draft(state: LeagueState, config: LeagueConfig, parameters : Para
                     retire_idx: np.ndarray) -> int:
     """Replace the retirees (picked by pick_retirees on the season just played) with new entrants and draft
     them. Returns the number of forfeited picks."""
-    rookie_idx = churn_player_pool(state, retire_idx)
+    rookie_idx = churn_player_pool(state, config, retire_idx)
     fortfeited_picks = assign_rookie_draft(state, config, full_draft_order, rookie_idx)
     return fortfeited_picks

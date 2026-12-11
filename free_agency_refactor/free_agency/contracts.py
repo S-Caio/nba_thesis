@@ -78,9 +78,11 @@ def make_action_mask_free_agency(state, config, team, free_agent_market, free_ag
     # Check if spot in free agency is actually invalid
     player_exists_mask = np.where(free_agent_market[player_id_actions, TEAM] != INVALID_MARKER, 1, 0)
 
-    # Second-round picks: only the team holding the draft rights may bid on them
+    # Second-round picks: only the team holding the draft rights may bid on them, while that team has room.
+    # HEURISTIC (2026-12-11): rights lapse once the holder's roster is full; otherwise a pick nobody may sign
+    # could leave a team that must fill its roster without a legal signing.
     slot_rights = np.where(free_agent_mapping >= 0, state.draft_rights[free_agent_mapping], 0)
-    rights_ok = (slot_rights == 0) | (slot_rights == team_id)
+    rights_ok = (slot_rights == 0) | (slot_rights == team_id) | _holder_full(state, config, slot_rights)
     player_exists_mask = player_exists_mask & rights_ok[player_id_actions]
 
     # Check to see if player is in the market
@@ -90,12 +92,17 @@ def make_action_mask_free_agency(state, config, team, free_agent_market, free_ag
 
     # mask_all = num_players_mask & salary_mask & available_players_mask
     mask_all = num_players_mask & salary_mask & player_exists_mask
-    if num_players >= (config.players_per_team - 1):
-        mask_all = np.append(mask_all, 1)
-    else:
-        mask_all = np.append(mask_all, 0)
+    # 2026-12-11: the league has exactly as many players as roster slots, so every team must fill its roster: pass
+    # only when full. Fallback: pass also when no signing is legal (it can only happen while the remaining free
+    # agents are draft picks whose holders still have room; the holders must sign or fill, so this ends).
+    can_pass = (num_players >= config.players_per_team) or not mask_all.any()
+    return np.append(mask_all, int(can_pass))
 
-    return mask_all
+
+def _holder_full(state, config, holder_ids):
+    """True where the team with id holder_ids (1-indexed; 0 = none) has a full roster."""
+    counts = np.bincount(state.players[:, TEAM].astype(int), minlength=config.n_teams + 1)
+    return (holder_ids > 0) & (counts[holder_ids] >= config.players_per_team)
 
 def make_action_mask(state, config, team, free_agent_market, free_agent_mapping):
     if (state.phase == FREE_AGENCY_PHASE).all(): # Free Agency
@@ -214,7 +221,7 @@ def submit_offer(state, config, agent, action, free_agent_mapping) -> bool:
         return _reject(config, f"{ctx}: player already signed by team {state.players[player_id, TEAM]}")
 
     rights = state.draft_rights[player_id]
-    if rights != 0 and rights != agent_to_team_id(agent):
+    if rights != 0 and rights != agent_to_team_id(agent) and not _holder_full(state, config, np.array([rights]))[0]:
         return _reject(config, f"{ctx}: draft rights held by team {rights}")
 
     has_bird = state.players[player_id, BIRD_TEAM] == agent_to_team_id(agent)

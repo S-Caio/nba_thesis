@@ -25,10 +25,11 @@ data = df.copy()
 data = data[data["season"] <= LAST_LABELLED_SEASON].copy()
 data["age_c"] = data["age"] - 27            # fixed centring constant (no leakage); keeps age / age^2 less collinear
 data["age_c2"] = data["age_c"] ** 2
-# theta = E[theta_t | own RAPM up to t] from the state-space filter: a regression calibration proxy for true
-# talent, so the model estimates P(exit | true talent). Possessions are left out on purpose: in the simulation
-# they are chosen by the agents, who could then decide exits through minutes.
-data["theta"] = data["theta_filt"]
+# theta = E[theta_t | own RAPM up to t] from the state-space filter (state_space_re.py), CENTRED on the season's
+# possession-weighted league mean (theta_c, build_exit_table.py; user decision 2026-12-11): exit depends on talent
+# relative to the league. A regression calibration proxy for true talent. Possessions are left out as a predictor
+# on purpose: in the simulation they are chosen by the agents, who could then decide exits through minutes.
+data["theta"] = data["theta_c"]
 data["poss"] = data["possessions"] / 1000   # comparison only (thousands of possessions)
 data["is_rookie"] = data["is_rookie"].astype(int)
 data[TARGET] = data[TARGET].astype(int)
@@ -127,7 +128,7 @@ MODEL_DIR = Path("../../free_agency_refactor/free_agency/samplers/player_exit_mo
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
 raw_cols = ["theta", "age", "collapse_years", "is_rookie"]
-train_df = df.rename(columns={"theta_filt": "theta"})
+train_df = df.drop(columns="theta_filt").rename(columns={"theta_c": "theta"})    # centred belief (see above)
 train_df = train_df[train_df["season"] <= 2016].dropna(subset=raw_cols + ["is_player_last_season"])
 y = train_df["is_player_last_season"].astype(int)
 

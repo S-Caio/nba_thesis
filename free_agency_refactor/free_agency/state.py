@@ -17,7 +17,8 @@ from .constants import (LeagueConfig,
                         RATING, TEAM, AGE, CONTRACT_LEN,
                         SALARY, OFFERS, POTENTIAL, 
                         IS_ROOKIE, DRAFT_PICK_NUMBER, 
-                        BIRD_TEAM, BELIEF, BELIEF_VAR, MODEL_BEST_LINEUP)
+                        BIRD_TEAM, BELIEF, BELIEF_VAR, MODEL_BEST_LINEUP, N_PLAYER_COLS, MU, BELIEF_MU,
+                        BELIEF_MU_VAR, BELIEF_COV)
 
 from .useful_objects.age_distribution import AgeDistribution
 from .useful_objects.pmf_sampling import load_pmf, sample_pmf
@@ -34,6 +35,7 @@ SAMPLER_PATH = PROJECT_ROOT / "samplers"
 
 VET_AGE_PATH = f"{SAMPLER_PATH}/primitives/vet_age_distribution.json"
 ROOKIE_AGE_PATH = f"{SAMPLER_PATH}/primitives/rookie_age_distribution.json"
+UNDRAFTED_AGE_PATH = f"{SAMPLER_PATH}/primitives/undrafted_age_distribution.json"   # state_space_re.py
 
 DRAFT_NUM_SAMP = f"{SAMPLER_PATH}/draft_number_dist.json"
 ORIGINAL_CONTRACT_LENGTH_PATH = f"{SAMPLER_PATH}/year_of_contract_collapse_dist.json"
@@ -41,6 +43,7 @@ ORIGINAL_CONTRACT_LENGTH_PATH = f"{SAMPLER_PATH}/year_of_contract_collapse_dist.
 # Age
 age_all_samp = AgeDistribution.load(VET_AGE_PATH)
 age_rookies_samp = AgeDistribution.load(ROOKIE_AGE_PATH)
+age_undrafted_samp = AgeDistribution.load(UNDRAFTED_AGE_PATH)
 
 # Ratings: true talent theta and the league's belief come from useful_objects/talent_model.py
 
@@ -89,6 +92,8 @@ class LeagueState:
     # Exclusive rights to sign a second-round pick during his draft offseason: 1-indexed team id per row of
     # `players` (0 = none). Kept outside `players` so observation shapes are unchanged.
     draft_rights: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    # Last offseason's turnover (player_lifecycle.churn_player_pool): exits, undrafted entrants, forced-out free agents
+    turnover_log: dict = field(default_factory=dict)
 
 
 def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> LeagueState:
@@ -145,43 +150,36 @@ def record_season_history(league: LeagueState, agent: str, win_pct: float, team_
 
 def _generate_players(n_players: int,
                       type = "vet", impute_draft_num_rookies = False) -> np.ndarray:
-    # ratings = sorted(stats.lognorm.rvs(loc=rating_loc, s=rating_shape, size=n_players), reverse=True)
-    # potential = stats.lognorm.rvs(loc = potential_loc, s = potential_shape, size = n_players)
+    """New player rows. type: "vet" (initial league), "rookie" (drafted), "undrafted" (replacement players,
+    state_space_re.py's undrafted-entrant prior; draft number 61 = undrafted, as in the data)."""
     zero_array = np.zeros(n_players) # Used for teams, contract_lens, salaries, and offers
-    # teams = np.zeros(n_players)
-    # ages = np.clip(np.round(np.random.normal(age_mean, age_std, size=n_players)), 19, 40)
     # NOTE: ages and talent are drawn independently for veterans (as with the old rating samplers).
     if (type == "vet") | (type == "vets"):
         ages = age_all_samp.sample(n_players)
-        ratings, belief, belief_var = talent_model.sample_vets(n_players, np.random)
+        ratings, mu, belief = talent_model.sample_vets(n_players, np.random)
         draft_pick_number = sample_pmf(draft_num_obj, n_players)
         is_rookie = np.zeros_like(ratings)
     elif (type == "rookie") | (type == "rookies"):
         ages = age_rookies_samp.sample(n_players)
-        ratings, belief, belief_var = talent_model.sample_rookies(ages, np.random)
+        ratings, mu, belief = talent_model.sample_rookies(ages, np.random)
         if impute_draft_num_rookies:
             draft_pick_number = np.random.choice(np.arange(1, 62), size = n_players, replace = False) # Maybe replace by model that gets AGE and RAPM to deduce draft_num
         else:
             draft_pick_number = np.zeros_like(zero_array)
         is_rookie = np.ones_like(ratings)
+    elif type == "undrafted":
+        ages = age_undrafted_samp.sample(n_players) if n_players > 0 else np.zeros(0)
+        ratings, mu, belief = talent_model.sample_undrafted(ages, np.random)
+        draft_pick_number = np.full(n_players, 61.0)
+        is_rookie = np.ones_like(ratings)
     else:
-        raise Exception("DID NOT SELECT THE CORRECT TYPE FOR SAMPLING. USE EITHER 'vets' or 'rookies'")
-    # contract_lens = np.zeros(n_players)
-    # salaries = np.zeros(n_players)
-    return np.vstack([
-        ratings, 
-        ages,
-        draft_pick_number,
-        is_rookie,
-        zero_array, # Teams 
-        zero_array, # Contract lens
-        zero_array, # Salaries
-        zero_array, # Offers
-        zero_array, # Bird team
-        belief,
-        belief_var,
-        zero_array, # Season possessions
-        ]).T
+        raise Exception("DID NOT SELECT THE CORRECT TYPE FOR SAMPLING. USE 'vets', 'rookies' or 'undrafted'")
+    m, mm, v, vm, cv = belief
+    rows = np.zeros((n_players, N_PLAYER_COLS))
+    for col, val in [(RATING, ratings), (AGE, ages), (DRAFT_PICK_NUMBER, draft_pick_number), (IS_ROOKIE, is_rookie),
+                     (BELIEF, m), (BELIEF_VAR, v), (MU, mu), (BELIEF_MU, mm), (BELIEF_MU_VAR, vm), (BELIEF_COV, cv)]:
+        rows[:, col] = val            # TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM, SEASON_POSS start at 0
+    return rows
 
 def agent_to_team_id(agent: str, adjustment: bool = True) -> int:
     """The value stored in players[:, TEAM] for this agent's roster.

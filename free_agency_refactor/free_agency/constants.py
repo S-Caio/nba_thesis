@@ -27,14 +27,21 @@ BIRD_TEAM = 8
 BELIEF = 9
 BELIEF_VAR = 10
 SEASON_POSS = 11     # possessions played so far this season (sets how noisy this season's RAPM is)
+# Player random effect (talent_model.py, 2026-12-11): MU is the TRUE permanent level; the belief about it is
+# BELIEF_MU (mean), BELIEF_MU_VAR (variance) and BELIEF_COV (cov with theta). Agents never see these columns.
+MU = 12
+BELIEF_MU = 13
+BELIEF_MU_VAR = 14
+BELIEF_COV = 15
+BELIEF_COLS = [BELIEF, BELIEF_MU, BELIEF_VAR, BELIEF_MU_VAR, BELIEF_COV]   # talent_model belief tuple order
 
 # ALWAYS REMEMBER TO UPDATE IF 
 COLS = [RATING, AGE, DRAFT_PICK_NUMBER, IS_ROOKIE, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM,
-        BELIEF, BELIEF_VAR, SEASON_POSS]
+        BELIEF, BELIEF_VAR, SEASON_POSS, MU, BELIEF_MU, BELIEF_MU_VAR, BELIEF_COV]
 N_PLAYER_COLS = len(COLS)
 # Columns of a player row the agents observe (free-agent market): RATING is replaced by BELIEF there, and the
-# BELIEF / SEASON_POSS columns themselves are dropped.
-OBS_PLAYER_COLS = [c for c in COLS if c not in (BELIEF, SEASON_POSS)]
+# BELIEF / SEASON_POSS columns and the random-effect columns are dropped.
+OBS_PLAYER_COLS = [c for c in COLS if c not in (BELIEF, SEASON_POSS, MU, BELIEF_MU, BELIEF_MU_VAR, BELIEF_COV)]
 N_OBS_PLAYER_COLS = len(OBS_PLAYER_COLS)
 
 # Possessions a team plays per game. HEURISTIC: about 93 in our own play-by-play count (2006-18); a 38-minute
@@ -64,8 +71,17 @@ CAP_HORIZON = 5
 #     LINEUP_D # "CONCENTRATED TANK"
 # ]
 
-MODEL_BEST_LINEUP = np.array([38, 36, 33, 30, 27, 23, 20, 16, 12, 5])
-MODEL_BEST_LINEUP = MODEL_BEST_LINEUP / MODEL_BEST_LINEUP.sum()
+# Roster slots per team (2026-12-11: 15, as in the NBA).
+# Best lineup = season-level mean share of team minutes by within-team rank, 2006-07..2017-18, top 15 renormalised
+# (initial_code/models/fit_lineup_weights.py; minutes per game out of 240: 33.6, 30.7, ..., 3.3, 2.2).
+# It replaced per-game median minutes for 10 slots (38, 36, ..., 5), which gave slots 11-15 zero minutes: a slot is
+# a season-long role, and over a season the bench plays through injuries, rest and trades.
+# The worst lineup is the best one reversed over all 15 slots. Every option sums to 1 (= 240 minutes per game).
+ROSTER_SLOTS = 15
+MODEL_BEST_LINEUP = np.array([0.14012, 0.12771, 0.1163, 0.10585, 0.09453, 0.08303, 0.07255, 0.06263, 0.05193,
+                              0.04204, 0.0339, 0.02655, 0.01983, 0.01386, 0.00915])
+MODEL_BEST_LINEUP = MODEL_BEST_LINEUP / MODEL_BEST_LINEUP.sum()      # removes rounding only (sum is 1.00000)
+assert len(MODEL_BEST_LINEUP) == ROSTER_SLOTS
 MODEL_WORST_LINEUP = MODEL_BEST_LINEUP[::-1]
 
 def lineup_interpolator(best_lineup, worst_lineup, weight):
@@ -87,7 +103,7 @@ RS_PHASE = np.array([0, 1], dtype = np.int32)
 @dataclass
 class LeagueConfig:
     n_teams: int = 30
-    players_per_team: int = 10
+    players_per_team: int = ROSTER_SLOTS
     salary_cap: float = 100.0
     luxury_tax_threshold: float = 120.0
     n_seasons: int = 10
@@ -121,6 +137,7 @@ class LeagueConfig:
         return self.n_players - ((self.players_per_team // 2) * self.n_teams)
 
     def __post_init__(self):
+        assert self.players_per_team == ROSTER_SLOTS, "lineups are defined for ROSTER_SLOTS slots"
         grid = np.mgrid[
             0:self.n_free_agents,
             0:len(self.salary_ranges),
@@ -131,7 +148,9 @@ class LeagueConfig:
 
     @property
     def n_players(self) -> int:
-        return round((self.n_teams * self.players_per_team) * 1.3)
+        # 2026-12-11: no unsigned pool. The league has exactly as many players as roster slots; free agency ends
+        # only when every roster is full (contracts.make_action_mask_free_agency, env._league_ready).
+        return self.n_teams * self.players_per_team
 
     @property
     def n_free_agency_actions(self) -> int:
