@@ -136,7 +136,7 @@ p_all_densities = (
         ),
         color="#6BAFD67B",
         alpha=0.01,
-        size=0.05,
+        size=0.5,
     )
     + geom_line(
         data=overall_density_df,

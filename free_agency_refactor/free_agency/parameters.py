@@ -4,11 +4,12 @@ import numpy as np
 @dataclass
 class ParameterHolder:
     # Reward parameters
-    kappa_wins: float = 4 # Use this when reward is win-pct based
-    # kappa_wins: float = 0.15 # Use this when reward is rank-based
-    playoff_bonus: float = 1
+    # kappa_wins: float = 0.15 # Use this when reward is win-pct based
+    kappa_wins: float = 4 # Use this when reward is rank-based
+
+    playoff_bonus: float = 0.2 # Set to 1 for rank-based reward
     # Tax parameters
-    tax_multiplier: float = 0.015
+    tax_multiplier: float = 0.01
     # tax_exponent: float = 1.5
 
 

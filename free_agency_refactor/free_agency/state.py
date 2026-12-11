@@ -86,6 +86,9 @@ class LeagueState:
     # Built by rosters.rebuild_rosters in the same slot order as `teams` (players ordered by BELIEF):
     teams_belief: dict[str, np.ndarray] = field(default_factory=dict)      # what agents observe
     team_player_ids: dict[str, np.ndarray] = field(default_factory=dict)   # row of each slot in `players`
+    # Exclusive rights to sign a second-round pick during his draft offseason: 1-indexed team id per row of
+    # `players` (0 = none). Kept outside `players` so observation shapes are unchanged.
+    draft_rights: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
 
 
 def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> LeagueState:
@@ -101,8 +104,15 @@ def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> League
     team_salaries = {agent: 0.0 for agent in possible_agents}
     team_win_pct = {agent: 0.5 for agent in possible_agents}
     team_has_history = {agent: 0.0 for agent in possible_agents}
-    team_win_pct_history = {agent: np.zeros(config.history_window, dtype=np.float32) for agent in possible_agents}
-    team_rating_history = {agent: np.zeros(config.history_window, dtype=np.float32) for agent in possible_agents}
+    # The league starts with a full window of PAST seasons, drawn, so that nothing in the observation marks the
+    # start of an episode (an empty window told the policy which season it was in; ENV_RECORD section 9).
+    # HEURISTIC: iid draws, not estimated. Win pct ~ Beta(4, 4) (sd 0.167; simulated win pct sd 0.161).
+    # Team rating (sum of the roster's beliefs) ~ N(5.5, 3.8^2): mean and sd of full-roster belief sums in the
+    # 26_12_08 eval, seasons 3+. Ignores the real link of past seasons to the current roster (serial corr ~0.6)
+    # and between win pct and rating.
+    K = config.history_window
+    team_win_pct_history = {agent: np.random.beta(4.0, 4.0, K).astype(np.float32) for agent in possible_agents}
+    team_rating_history = {agent: np.random.normal(5.5, 3.8, K).astype(np.float32) for agent in possible_agents}
     team_pct_played = {agent : 0.0 for agent in possible_agents}
 
     offer_player = -np.ones(config.n_teams, dtype=np.int64)
@@ -117,6 +127,7 @@ def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> League
         phase,
         teams_belief={agent: np.zeros(config.players_per_team) for agent in possible_agents},
         team_player_ids={agent: -np.ones(config.players_per_team, dtype=np.int64) for agent in possible_agents},
+        draft_rights=np.zeros(len(players), dtype=np.int64),
     )
 
 

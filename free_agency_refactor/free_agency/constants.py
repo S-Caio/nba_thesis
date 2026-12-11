@@ -98,6 +98,9 @@ class LeagueConfig:
     salary_ranges: np.ndarray = field(default_factory=lambda: np.array([1, 5, 10, 15, 20, 25, 30, 35]))
     # salary_ranges: np.ndarray = field(default_factory=lambda: np.arange(0, 35, 5))
     contract_lengths: np.ndarray = field(default_factory=lambda: np.arange(1, 6))
+    # Contracts this long are only open to the team holding the player's Bird rights (incumbent advantage,
+    # as in the NBA, where only the incumbent can offer the extra year)
+    bird_only_length: int = 5
 
     # Rookie draft
     rookie_contract_len: int = 4

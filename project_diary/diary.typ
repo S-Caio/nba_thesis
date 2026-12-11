@@ -745,14 +745,14 @@ And there have been a few developments in my target population. Namely, I think 
 So using these leagues I was able to calculate the mean distance of my simulations against every real-life league. And the results are encouraging, showing that my simulations do indeed resemble the NBA more than any other league (@mean_distance_leagues) below. The 95% CI is ridiculously tight because I was able to make a lot of comparisons. For example, with 20 NBA seasons and 1000 episodes of 10 seasons each I was able to get $20000 dot 10000 = 200000$ comparisons for the NBA alone. This of course makes a crucial assumptions, which is that these seasons are iid draws from a distribution of seasons. I thought this was reasonable since the question I am asking is, essentially, how well does a randomly-selected simulated season match up with a randomly-selected real-life season in each of the leagues. I could create some sort of temporal dependence by looking at 3-season blocks, for example, but I think that is unecessary. I don't see why the _shape_ of seasons has to be temporally dependent on each other. While there is of course some strong persistence from season to season in which teams are at the top and which are at the bottom, the inherent shape of the distribution should not depend on a previous season, if we look at teams as exchangeable units. 
 
 #figure(
-  image("../free_agency_refactor/eval_scripts/generated_plots/league_distances_bar_05_09_26.pdf", width : 75%),
+  image("../free_agency_refactor/eval_scripts/generated_plots/archive/distances/league_distances_bar_05_09_26.pdf", width : 75%),
   caption: "Mean energy distance between simulations and leagues. Seasons treated individually as iid draws, without temporal dependence."
 ) <mean_distance_leagues>
 
 However, all is not so bright. I also built that plot that looked at the energy distance within all scraped NBA seasons and compared against the distance that I get when I compare simmed vs real-life NBA seasons. There are naturally fewer comparisons to be made only within the realm of real-life NBA seasons, so the standard errors are reasonably large, but the evidence is strong that my current simulations do not approach the real NBA. This is shown in @mean_distance_within_nba below, where the simmed vs NBA distribution is clearly much to the right of the within-NBA distribution. In fact, we can put a number on this thanks to bootstrapping. I observed that the number of within-NBA mean distances that are lower than the simulations is around 98%. Clearly not such a great figure.
 
 #figure(
-  image("../free_agency_refactor/eval_scripts/generated_plots/within_nba_vs_simmed_density_plot_05_09_26.pdf", width : 75%),
+  image("../free_agency_refactor/eval_scripts/generated_plots/archive/densities/within_nba_vs_simmed_density_plot_05_09_26.pdf", width : 75%),
   caption : "The densities of mean energy density when comparing NBA seasons to other NBA seasons, and simulations against NBA seasons, respectively."
 ) <mean_distance_within_nba>
 
@@ -801,7 +801,7 @@ And then I need to think of other mechanisms that I can implement:
 I have good news! I managed to get bi-modality back, and boy did I get it! In fact, it might have been too strong. Either way, I am happy though. This gives me something to work with, definitely. Let's start by inspecting the density plots.
 
 #figure(
-  image("../free_agency_refactor/eval_scripts/generated_plots/all_densities_14_09_26.pdf", width : 75%),
+  image("../free_agency_refactor/eval_scripts/generated_plots/archive/densities/all_densities_14_09_26.pdf", width : 75%),
   caption : "Strong bi-modality. In fact, a little too strong."
 )
 
@@ -817,7 +817,7 @@ I consider this to be some great progress! There is definitely some work to be d
 Also, just to register, here is the distance to NBA seasons:
 
 #figure(
-  image("../free_agency_refactor/eval_scripts/generated_plots/within_nba_vs_simmed_density_plot_14_09_26.pdf", width : 75%),
+  image("../free_agency_refactor/eval_scripts/generated_plots/archive/densities/within_nba_vs_simmed_density_plot_14_09_26.pdf", width : 75%),
   caption : "Still doesn't reproduce the NBA very well..."
 )
 
@@ -864,13 +864,13 @@ So now for the final reward calculation the expression is simply $cal(R) - cal(L
 I re-trained the model with guesstimated parameters and I found some encouraging signs.
 
 #figure(
-  image("../free_agency_refactor/eval_scripts/generated_plots/all_densities_26_09_26.pdf", width : 75%)
+  image("../free_agency_refactor/eval_scripts/generated_plots/archive/densities/all_densities_26_09_26.pdf", width : 75%)
 )
 
 To me the seasons are starting to look quite realistic! And it is also closer to the real NBA by energy distance, it seems:
 
 #figure(
-  image("../free_agency_refactor/eval_scripts/generated_plots/within_nba_vs_simmed_density_plot_26_09_26.pdf", width : 75%)
+  image("../free_agency_refactor/eval_scripts/generated_plots/archive/densities/within_nba_vs_simmed_density_plot_26_09_26.pdf", width : 75%)
 )
 
 So this is encouraging! And now I will move onto the calibration portion. The first thing I will do is to create some fake data with some random parameters. Then I will run my model and see if I get the true parameters out.
@@ -1092,6 +1092,90 @@ $
 $
 
 So I still have the made-playoffs term $chi$, and now I have this new win-percentage term. I put $eta$ in the formula here, but really I will set $eta = 1$. This helps identifiability, as then all the other costs and rewards are identified up to this scale, meaning that a 100% win season has a value of 1.
+
+== December 12, 2026
+
+Ok, so I have good news and bad news. The good news is that the win-based rewards can generate tanking, and I fixed some issues I was having with contracts.
+
+To start with the contracts, I was having an issue where players would move between teams way too much, leading to a very low rank persistence when compared to real NBA data. This can also be attributed to players declining much too quickly, even with the state-space model. Still, I wanted to fix contracts first. I gave "incumbent" teams --- the ones that already had the player in their salary sheet --- the ability to offer 5-year contracts. All other teams were limited to 4. This mirrors NBA data#footnote("Though it is quite permissive"), and ends up being quite useful. Below was the original situation (by bin of perceived ability $theta$) and the situation after creating this new rule.
+
+#figure(
+   grid(
+    columns: (1fr, 1fr),
+    gutter: 1em,
+    image("../free_agency_refactor/eval_scripts/generated_plots/26_12_06/contracts/expiring_by_belief_tier.pdf"),
+    image("../free_agency_refactor/eval_scripts/generated_plots/26_12_08/contracts/expiring_by_belief_tier.pdf"),
+    
+  ),
+  caption : [Share of re-signings before (left) and after (right) the new contract option for incumbent teams]
+)
+
+I haven't checked the real rate, but this is certainly some positive development. Here is rank persistence:
+
+
+#figure(
+   grid(
+    columns: (1fr, 1fr),
+    gutter: 1em,
+    image("../free_agency_refactor/eval_scripts/generated_plots/26_12_06/win_pct/rank_persistence.pdf"),
+    image("../free_agency_refactor/eval_scripts/generated_plots/26_12_08/win_pct/rank_persistence.pdf"),
+    
+  ),
+  caption : [Rank persistence before contract change (left) and after new contract option (right)]
+)
+
+And on the tanking front, my guesstimated parameters were able to reproduce some of it:
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/26_12_08/lineups/effort_vs_winpct.pdf", width : 75%),
+  caption: [Chosen effort level $lambda$ per step in the season.]
+)
+
+But if we break it down by season, we see a curious temporal pattern, where teams tank early and then compete full tilt after about season 4 or 5. Clearly there is some temporal dependence here, and I am trying to fix the issue. I started by randomly drawing a history, instead of giving it a masked history at the beginning (which told the model it was at the beginning, thus giving it a sense of time). 
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/26_12_08/lineups/effort_by_season.pdf", width : 75%),
+  caption: [Chosen effort level $lambda$ per step in the season.]
+)
+
+
+I also saw that my player-exit model was operating on true $theta_i$ instead of the filtered one. The model was trained on filtered belief though, and that had also was part of the cause. A new run is underway and we'll see how much of the issue it addresses.
+
+Another potential source of this bias is the player evolution model. I suspect it is still underrating persistence in star behaviour a little. To this end, I started experimenting with adding more to the original model. It seems like adding BPM is a good idea. Here is the model:
+
+$
+  & theta_(t+1) = alpha + rho theta_t + beta_1 (a - 27) + beta_2 (a - 27) ^2 + w, quad w ~ cal(N)(0, tau^2) \
+  & r_(t) = s theta_t + s dot u, quad u ~ cal(N)(0, sigma^2 / p_t), quad s = p_t / (p_t + k) \
+  & b_t = m + g theta_t + q_i + e_t, quad e_t ~ N(0, omega / p_t), \
+  & quad q_i ~ N(0, phi^2) ("constant per player"), quad "corr"(u, e) = nu
+$
+
+The first two lines are the same as the original state space model. Now the third line models BPM $b_t$ as a function of $theta_t$. There are some important differences here though. BPM isn't regularised, so $s$ drops out. Instead what we see is an intercept $m$ (to adjust for any differences in scale between BPM and RAPM, though these should be minute), and $q_i$. $q_i$ is a player-level random effect that absortbs any persistent differences between RAPM and BPM. For example, BPM is known to overestimate the performance of rebounders, while players with a lot of intangibles are underrated by the metric, when compared to RAPM. $q_i$ soaks all of that up per player to account for player-type biases in BPM. Furthermore, since bouts of shooting luck probably affect both RAPM and BPM, I included a correlation between both their errors, $nu$.
+
+Yet, in the tests I ran, BPM wasn't that much of a game-changer. For example, it decreased persistence from a $rho$ of 0.91 to 0.89. The effect on attenuation was small and not all that great. For now I will keep RAPM as the only measurement.
+
+#figure(
+  image("../initial_code/results/state_space_calibration/bpm/4_star_trajectory_rapm.png", width : 75%)
+)
+
+== December 12, 2026
+
+Arnes was down so I couldn't really work that much. The previous run finished though, so I had a look at the results. If you recall, the player exit model now performs on the filtered belief instead of the true value. Furthermore, agents now receive random draws for history instead of dummy values. This was implemented in order to stop temporal arbitrage --- tanking at the beginning and going full-tilt later on.
+
+Doesn't seem to have worked so well. Now there is no tanking whatsoever and the pattern is a little weird, with tanking happening more at the beginning of the season than at the end.
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/26_12_11/lineups/effort_by_step.pdf", width: 75%)
+)
+
+And the overall talent in the cohort keeps rising, which is not exactly what I want:
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/26_12_11/talent/talent_quantiles_all_players.pdf", width: 75%)
+)
+
+I will try joint estimation of the talent and player exit model.  I hope this helps a little. 
+
 #pagebreak()
 
 

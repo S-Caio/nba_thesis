@@ -1,6 +1,6 @@
 # State-space talent model: record of decisions, results and limitations
 
-Last updated: 2026-12-02. Code: `initial_code/models/state_space_rating.py` (sections 1–8).
+Last updated: 2026-12-11 (current state and decision log: §13; league roll-forward check: §14). Code: `initial_code/models/state_space_rating.py` (sections 1–11) and `initial_code/models/sim_cohort_tube.py` (§14).
 Data: `initial_code/data/processed/own_rapm_entries.csv`, built by `initial_code/processing/build_own_rapm.py`.
 Full run: `sbatch` job running `python -u state_space_rating.py` from `initial_code/models/` (partition `all`,
 4 CPUs, 16 GB). It takes about 6 minutes. The reference run is SLURM job 22135145, completed 2026-12-02, exit 0,
@@ -181,6 +181,35 @@ The best OLS is `OLS lag1+lag2+age+poss`. Unlike the iterable OLS in §5, it is 
   minutes choices would drive ratings (the causal loop in §6). Without possessions, the OLS attenuation is much
   worse (top-10% bias +1.5 to +1.7, §5).
 
+### 5c. Lag regression with a player random intercept (one-off benchmark, SLURM 22396946, 2026-12-09)
+**Question.** Does a player-level random effect fix the attenuation of a lag model? Model:
+RAPM_{t+1} = b0 + b1·RAPM_t + age + age² + u_i + e, with u_i ~ N(0, σ_u²) (statsmodels MixedLM, REML). Same pairs as
+section 4 and the same 3-ahead set as section 8; the OLS rows reproduce §5 exactly. The player effect for a forecast
+made at t uses only pairs whose next season is ≤ t: û_i = n·σ_u²/(n·σ_u² + σ_e²) × mean residual (0 with no
+history). The script was a temporary one-off and is deleted; the output is in `results/re_lags_run_22396946.log`.
+
+- Fit: the lag coefficient falls from 0.40 (OLS) to **0.19**; σ_u² = 0.84, σ_e² = 3.21 (the player effect is 21%
+  of the residual variance).
+
+| Model | One-step OOS RMSE / log score | 3-ahead RMSE | 3-ahead bias, top / bottom 10% | 3-ahead 90% coverage | p99 draws (actual 6.27) |
+|---|---|---|---|---|---|
+| OLS lag1+age | 1.978 / −2.102 | 2.162 | +1.67 / −0.50 | 0.90 | 5.15 |
+| OLS lag1+lag2+age | 1.937 / −2.081 | | | | |
+| RE, û_i from data up to t | 1.934 / −2.081 | 2.067 | **+0.81** / −0.10 | 0.85 | 4.80 |
+| RE, u_i unknown (drawn; new player) | | 2.227 | +2.13 / −0.58 | 0.89 | 5.00 |
+| State-space (§5) | **1.889 / −2.009** | **1.987** | **+0.33** / +0.07 | | 5.67 |
+
+- **The RE halves the OLS star attenuation but stays well behind the state-space model.** It works through the
+  same channel as the Kalman filter: it averages several noisy seasons, so the errors in the lag variable matter
+  less. The filter does this better (it weights each season by its possessions). This is also why the RE added to
+  the state-space model (§11) changed nothing.
+- **It fails for players without a history.** With b1 = 0.19 and u_i unknown, forecasts fall to the mean fast
+  (top-decile bias +2.13, worse than OLS). That case covers rookies and the initial league in the environment.
+- Its intervals are too narrow (85% at a nominal 90%), because û_i is treated as known for three seasons.
+- FLAG: a random intercept with a lagged dependent variable is inconsistent in short panels (u_i correlates with
+  RAPM_t). Some early folds hit the σ_u² = 0 boundary (convergence warnings). Descriptive benchmark only.
+- **Conclusion:** no change; the state-space model stays ahead on every check.
+
 ## 6. The minutes limitation (main known weakness)
 
 **What it is.** Talent evolves independently of playing time. Possessions only set how noisy a season's RAPM is;
@@ -231,6 +260,7 @@ sensitivity check, not an estimated one.
 | Draft pick in the rookie prior, to calibrate scouting noise σ_scout | the pick explains **0.6%** of rookie talent variance; implied σ_scout SD 24.5 | Top picks are not better as rookies (year 0: picks 1–3 average −0.59 vs −0.43 for picks 31–60) but are by year 4 (+1.51 vs +0.41) and enter younger (20.6 vs 22.9). Pick value runs through age and development. **Parked** until the simulation wiring. |
 | Two-component mixture for entry talent (rookies and veterans) | +2.9 log-likelihood for 6 parameters; AIC 22300 vs 22294; parameters differ wildly across 5 starting points | Not identified; the skew is explained by minutes. Code removed. |
 | Minutes as a second linear measurement, log MPG = α + β·θ + e | rookie variance 3.8 → 15.9, τ² doubled, RAPM down-weighted | MPG vs talent is a hockey stick (about 15 MPG for all below-average players, rising and capping at about 34–38 MPG above), so a linear link redefines talent as playing time. Code removed. |
+| Possessions as a predictor in the θ transition (θ_{t+1} = … + β·poss_t) | not fitted | Beyond the reasons in §6 (the estimated β mostly captures selection, it would extrapolate to w = 0, and agents could exploit the loop): (a) **it would confound the tanking diagnostic**: a tank lineup would also develop the weak players, so tanking for the draft and tanking for development could not be separated; (b) **the environment's possession levels are not the NBA's**: every rostered player gets minutes in every game (the minimum slot weight is 5 MPG, `MODEL_BEST_LINEUP` in constants.py; no DNPs, and empty slots pass their minutes on). Because β·poss shifts the mean, the level matters, and possessions would rise along an episode. Minutes shares do not avoid this, because the environment's shares are never 0. Also, a steady +β·poss works like a player random effect, which left the star gap unchanged (§11), and the survivorship part of the gap (§12) depends on shocks after t, which no predictor at t can capture. |
 | Potential / lognormal scale (the user's hand-tuned model) | not fitted | The user chose simplicity. A fat tail would need an approximate filter, and its size drives the tanking results. |
 | Age spline (5 df) in the transition | AIC 22295.1 vs 22294.2 | No gain; the quadratic is kept. The code stays as a benchmark. |
 
@@ -389,3 +419,251 @@ One new parameter. The filter is still the exact linear Kalman filter, with stat
   is the minutes-selection issue of §6, not a missing persistence term.
 
 Decision pending (user): the RE is statistically significant but changes no substantive output.
+
+**Decision (user, 2026-12-09): WS/48 and the random effect are dropped.** Their code is in commit a2b6db9. The
+script now has section 10 = RAPM only vs RAPM+BPM (figures in `results/state_space_calibration/bpm/`) and
+section 11 = survivorship check. The exports (2b) stay RAPM-only until decided.
+
+## 12. Survivorship check: why stars "fade too fast" (section 11, SLURM 22392737, 2026-12-09)
+**Hypothesis.** The star panel keeps only players observed in all of t+1 to t+4. Survival depends on what happens
+after t, so survivors are the stars with good later shocks. Their later θ estimates then exceed the forecast from t
+even under a correct model. Figures are in `results/state_space_calibration/survivorship/`.
+
+**Test A (real data).** Stars are defined without the future: the top 10% of RAPM at t (n = 368). 82% survive four
+seasons, against 49% of all players.
+- Surprise z one season later (RAPM-only): survivors +0.13 (SE 0.06), later leavers −0.29 (0.12), all stars +0.06
+  (0.05). This is the predicted pattern.
+- The θ gap at t+4 shrinks as selection weakens:
+  - RAPM-only: 0.60 on the 10i panel, 0.43 among stars surviving all four seasons, 0.40 among stars observed at
+    t+4;
+  - RAPM+BPM: 0.84, 0.65 and 0.57.
+- P(playing next season) rises from 0.73 (worst decile of surprise) to 0.93 (best).
+
+**Test B (simulation, 20 leagues per cell).** The RAPM-only model is the truth. Exit uses a logit on the league's
+θ_filt and age (FLAG: drops collapse_years and is_rookie; exit is permanent). Minutes are the real season's
+possessions resampled and assigned by rank of θ + N(0, η²) league-wide (FLAG: not within team). Diagnostics use
+the true parameters.
+
+| | gap t+4 (10i panel) | RAPM t+4 obs − expected | survivors / leavers z(t+1) | P(next), worst / best z decile |
+|---|---|---|---|---|
+| no exit, random minutes | −0.02 (0.02) | −0.02 | — | — |
+| no exit, minutes η=2 | 0.15 (0.02) | 0.18 | — | — |
+| exit, random minutes | 0.16 (0.02) | 0.09 | +0.09 / −0.28 | 0.75 / 0.92 |
+| exit + minutes η=2 | 0.27 (0.03) | 0.28 | +0.11 / −0.22 | 0.79 / 0.93 |
+| **real data** | **0.60** | **0.70** | **+0.13 / −0.29** | **0.73 / 0.93** |
+
+- **Harness valid.** With no selection, the gap is about 0. In every cell, the *true* θ gap of all stars
+  (leavers included) is about 0, as it must be. The in-simulation belief equals the `kalman()` filter exactly.
+- **The simulated exit matches the real one** on the survivor/leaver surprises and on survival by surprise.
+- **Selection explains about half the gap (0.27 of 0.60) at the true parameters.**
+- **Refit on simulated exit + minutes leagues (2 reps, indicative):** ρ −0.014, τ² −0.34 (−28%), a0 +0.72,
+  Pv −1.3. *Superseded by the 20-league refit test below.*
+
+### 12b. Refit test (section 11, SLURM 22394525, 2026-12-09)
+**Question.** On real data the gap is computed with *estimated* parameters, but Test B used the *true* ones. Does
+the parameter bias from selection close the rest of the gap? Each simulated league is fitted as the real data are,
+and the gap is recomputed with the fitted parameters (filter and forecast both). 20 leagues per exit cell. Log:
+`results/state_space_refit_run_22394525.log`. (The Test B table in this run differs slightly from §12, e.g. exit +
+minutes 0.296 vs 0.266, because the refits change the random stream.)
+
+| Estimate − truth, mean (SE) | exit, random minutes | exit + minutes η=2 |
+|---|---|---|
+| ρ | +0.000 (0.004) | −0.011 (0.004) |
+| τ² | +0.05 (0.04) | −0.19 (0.04) |
+| a0 / Pr | +0.00 / +0.05 | +0.83 / −1.02 |
+| mv / Pv | +0.13 / −0.14 | +0.69 / −1.16 |
+| Gap t+4, 10i panel: true / fitted parameters | 0.14 / 0.14 | 0.23 / **0.18** |
+| Gap t+4, stars observed at t+4, fitted parameters | 0.14 | **0.17** |
+| True θ at t+4 − fitted forecast, all stars | −0.00 | **−0.30** |
+
+Real data: gap 0.60 (10i panel), 0.40 (stars observed at t+4).
+
+- **Exit alone biases no parameter.** Expected: exit depends only on observed data (missing at random), which
+  the likelihood ignores. The 2-rep ρ bias of −0.020 was noise. All parameter bias comes from minutes that
+  follow talent (§6).
+- **Parameter bias does not add to the gap; it lowers it slightly** (0.23 → 0.18). The fitted parameters move
+  the later estimates as well as the forecast. The rough 0.1–0.2 estimate above was wrong.
+- **Mid-career gaps are a source of selection the simulation lacks.** Real data: 0.60 on the 10i panel vs 0.40
+  for stars observed at t+4. In the simulation the two panels coincide, because exit is permanent.
+- **The gap is not a clean measure of true persistence.** Under minutes selection the fitted forecast for stars
+  is 0.30 *above* their true talent at t+4, yet the later estimates still exceed it.
+- **Caveat: the truth in Test B is the naive real-data fit,** which §6 shows is itself biased by minutes
+  selection (ρ, τ², Pr too low). A consistent truth is the bias-corrected parameters (§6, §8a).
+
+**Conclusion so far (updated after §12b).** Selection is the largest identified part of the star gap, not proof
+that persistence is missing. This matches the RE result (§11). Parameter bias does not explain the rest. On the
+fairer panel (stars observed at t+4) about 0.1–0.2 of 0.40 is unexplained. This could be missing persistence,
+mid-career gaps, selection stronger than these simple rules, or the naive truth used in the simulation. The environment's exit
+model uses θ, so the environment reproduces the survivorship part automatically.
+
+### 12c. Where is the right skew? (section 6b, SLURM 22394877, 2026-12-09)
+**Question.** Should talent be lognormal (or shocks multiplicative)? Two checks against 20 replicate leagues from
+the fitted RAPM-only model, with minutes at random and by talent (η = 2, `simulate_selected`). Log:
+`results/state_space_skew_run_22394877.log` (sections 1–6b only).
+- **S1 shocks:** one-step z among player-seasons above 3,000 possessions (n = 2,184), where z is mostly the talent
+  shock.
+- **S2 entry:** filtered θ in a player's first three seasons (n = 3,032).
+
+| | Real | Minutes by talent η=2, mean [2.5%, 97.5%] | Minutes at random |
+|---|---|---|---|
+| S1 z skewness, > 3,000 poss | −0.01 | +0.01 [−0.08, +0.08] | −0.00 [−0.09, +0.07] |
+| S1 z excess kurtosis, > 3,000 poss | +0.13 | +0.03 [−0.14, +0.20] | +0.00 [−0.12, +0.17] |
+| S2 θ_filt skewness, first 3 seasons | +0.86 | +0.70 [+0.55, +0.86] | +0.45 [+0.30, +0.63] |
+| S2 θ_filt p99, first 3 seasons | 4.00 | 4.01 [3.62, 4.39] | 3.58 [3.34, 3.80] |
+
+- **Shocks are Gaussian.** No skew and no excess kurtosis where the shock dominates. This is evidence against
+  multiplicative shocks, which are the same as a log-scale AR(1) (a lognormal latent).
+- **The entry tail is the minutes effect.** The early-career p99 matches exactly under minutes by talent and lies
+  outside the range under random minutes.
+- **The entry skew sits at the edge of the η = 2 range** (weak evidence of mildly skewed rookie talent). The
+  replicates use the naive parameters, whose rookie variance is too low (§6); the corrected parameters may close it.
+- **Deferred (user, 2026-12-09):** the rerun of Test B and of these checks with the corrected parameters as the
+  truth.
+
+## 13. Current state and decision log (2026-12-09)
+
+This section summarises where the model stands, what was decided and why. Details are in §10–12.
+
+**Script.** `models/state_space_rating.py` has 11 sections. Sections 1–9 are unchanged from §4–5b. Section 10 is
+RAPM only vs RAPM+BPM, and section 11 is the survivorship check.
+
+**Numbering.** Section numbers in §10–11 of this record refer to the earlier script. The earlier script holds the
+WS/48 variant, the three-measurement filter and the random effect, and is preserved in commit a2b6db9.
+
+**Logs.**
+- Reference log: `results/state_space_surv_run_22392737.log`.
+- Refit test (§12b): `results/state_space_refit_run_22394525.log`.
+- Earlier runs:
+  - `state_space_bpm_run_22384516.log`
+  - `state_space_ws_run_22386285.log`
+  - `state_space_3m_run_22388358.log`
+  - `state_space_re_run_22391761.log`
+
+Figure folders are under `results/state_space_calibration/`.
+
+### Decisions taken
+
+| # | Decision | Reason (key number) | Evidence |
+|---|---|---|---|
+| D1 | RAPM stays the anchor of θ (box scores load on θ, never the reverse) | θ stays in RAPM points in every model, so models, rookie priors and the game test compare directly. RAPM is the only measurement built to be on the scale of points per 100 possessions. | §10 |
+| D2 | BPM enters as a second measurement with a persistent per-player gap b_i | Without b_i, the RAPM one-step errors were autocorrelated within player (0.087, about 6 SE). With b_i the autocorrelation is −0.003. | §10; log 22392737, section 10c |
+| D3 | r = 0 (no within-season RAPM–BPM error correlation) | The rule: free r only if the profile is peaked, recovery works, and the autocorrelations stay below 0.03. r fails the last condition: any r ≥ 0.1–0.2 brings the autocorrelation back and shifts ρ, τ², σ² and k. | §10 |
+| D4 | BPM below 50 possessions is treated as missing (heuristic) | BPM there is not Gaussian (kurtosis 77). Estimates barely move with the cutoff at 0 or 150 (ρ 0.900 / 0.897 / 0.893, a0 −2.06 / −2.04 / −1.99). | log 22392737, section 10f |
+| D5 | Age curve stays quadratic (no splines) | The splines were not worth the extra parameters (§5). | §5 |
+| D6 | **WS/48 dropped** | It adds nothing on actual games: team-season R² 0.619 vs 0.620 for RAPM only, and 0.659 vs 0.667 when added on top of BPM. It also makes the star attenuation worse (top-decile bias three seasons ahead +0.69, against +0.32 for RAPM only). Suspected team component in WS (untested). | §10, §10b; `ws48/4_attenuation_3_ahead_all.png`, `ws48/8_star_trajectory_theta.png` |
+| D7 | **Player random effect dropped** | It is significant (LR 16.1, p = 3e-5) but weakly identified: the profile collapses at σ_μ² = 4, and recovery is −1.4 SE. It changes no output that matters: the star gap goes from 0.84 to 0.80, team R² from 0.667 to 0.671, and the lag-correlation profile is unchanged. An extra parameter for no gain goes against the simplicity rule. | §11; `random_effect/3_star_trajectory_theta.png`, `random_effect/4_projected_talent_age25.png` |
+| D8 | The star gap is read as mostly a **selection artefact**, not missing persistence | Real data: survivors' surprise one season later is +0.13 and later leavers' is −0.29. The gap shrinks from 0.60 to 0.40 under weaker panel selection. Simulation with the true model and realistic exit and minutes rules gives a gap of 0.27, against 0.60 real. The simulated exit matches the real survivor/leaver surprises and survival by surprise. | §12; `survivorship/1_gap_by_panel_real.png`, `survivorship/2_gap_simulated_vs_real.png` |
+
+### Where the two candidate models stand
+
+From log 22392737; θ is in RAPM points.
+
+| | RAPM only | RAPM+BPM |
+|---|---|---|
+| ρ / τ² | 0.916 / 1.21 | 0.897 / 1.55 |
+| OOS one-step RAPM: RMSE / log score / PIT KS p | 1.873 / −1.994 / 0.008 | **1.837 / −1.975 / 0.68** |
+| Median filtered SD, 1st / 3rd season | 1.82 / 1.52 | **1.32 / 1.10** |
+| Games (10,829, unseen): corr / slope | 0.381 / **0.93** | **0.397** / 0.85 |
+| Team-seasons (270): R² / slope | 0.620 / **1.00** | **0.667** / 0.91 |
+| Three seasons ahead: RMSE / top-decile bias | 2.030 / **+0.32** | **2.004** / +0.43 |
+| Stars: θ gap at t+4 (10i panel) | **0.60** | 0.84 |
+| Rookie a0 / Pr; p99 at age 20 | −1.41 / 3.82; 2.80 | −2.04 / 3.43; 2.14 |
+| Selection check η=2: bias in a0 / Pr / τ² | +0.68 / −0.32 / +0.02 | +0.49 / −0.55 / −0.12 |
+
+Figures: `bpm/1_rookie_prior.png`, `bpm/2_attenuation_3_ahead.png`, `bpm/3_test_statistics.png`,
+`bpm/4_star_trajectory_rapm.png` and `bpm/5_star_trajectory_theta.png`.
+
+### Open decisions (left for the user; no fitting done)
+
+1. **Which model the exports use (2b).** The contract and exit models need refitting after a switch.
+   - *For RAPM+BPM:*
+     - better out-of-sample RAPM forecasts and calibration (KS p 0.68 vs 0.008);
+     - better team-season R²;
+     - about 30% smaller filtered uncertainty.
+   - *Against:*
+     - its θ spreads teams about 9% too wide (slope 0.91);
+     - a larger star gap;
+     - a narrower rookie tail, which could understate what a top pick is worth if BPM undervalues raw rookies.
+   - *Neither* fixes the minutes-selection bias.
+2. **Does selection explain the whole star gap?** Answered in part (§12b): no. Parameter bias does not add to
+   the gap. About 0.1–0.2 of 0.40 is unexplained on the fairer panel.
+   - *Next test:* repeat Test B with the bias-corrected parameters (§8a) as the truth, adding mid-career gaps.
+3. **Selection bias in the parameters.** Settled by §12b (20 reps): exit causes no bias; minutes do (τ² −0.19,
+   a0 +0.83, Pr −1.0, ρ −0.011). The §8a correction (minutes only) therefore covers the relevant bias; no
+   extension to exit is needed.
+   - *Options:* use the §8a corrected parameters in the environment (with η as a sensitivity range), or report
+     the bias as a known limitation.
+   - For the environment this matters more than the star gap: rookie mean, talent volatility.
+4. **Star diagnostics in future figures.** The balanced "10i panel" overstates the gap by construction.
+   - *Option:* show the unconditional-star version (`survivorship/1_gap_by_panel_real.png`) or the simulated
+     reference next to it.
+
+### Flagged simplifications in the survivorship simulation (§12)
+
+- The exit logit uses θ_filt and age only (it drops collapse_years and is_rookie).
+- Exit is permanent (no mid-career gaps).
+- Minutes are assigned league-wide rather than within team.
+- Possessions are resampled with replacement from each season's real distribution.
+
+## 14. League roll-forward check: the active league's RAPM distribution (2026-12-11, SLURM 22448573)
+**Question.** Do the state-space model and the exit model, run together the way the environment runs them,
+reproduce the real RAPM distribution of the active league season by season? Code:
+`models/sim_cohort_tube.py`, run from `models/` as `python sim_cohort_tube.py [reps]`. Outputs are in
+`results/rapm_distribution/`: `sim_vs_real_tube.png/pdf` and `sim_vs_real_quantiles.csv`. The plain real tube is in
+`rapm_tube.png` and `rapm_p90_p50.png`.
+
+**Setup.** There are 200 simulated leagues. Each is rolled forward from 2006-07 with no re-anchoring to the data,
+using the RAPM-only parameters and the environment's own code: `talent_model` (transition, measurement, Kalman
+belief, rookie and veteran samplers), the rookie age sampler, and the exit model scored on the belief.
+
+Each season runs in this order:
+1. possessions are assigned and RAPM is simulated;
+2. the belief is updated;
+3. exits are drawn, weighted by risk and without replacement (as `pick_retirees`);
+4. survivors age, evolve and get the belief prediction;
+5. rookies enter.
+
+Choices (user-approved; HEURISTIC where marked):
+- **League size follows the real data.** Exits and entries equal the real counts of players leaving and appearing
+  (about 85 a season; 148 entries in 2017-18). The environment's 60 out of 390 is a 15% rate. Every simulated
+  entrant is a rookie, whereas real "new" players also include returnees after a gap, and real "exits" include
+  players who later return.
+- **Start.** The real 2006-07 players with their real ages. Players with draft_year 2006 draw from the rookie prior;
+  everyone else uses `sample_vets`, which gives N(mv, Pv) with a warm-start belief.
+- **Possessions.** Each season uses that season's real possession vector, handed out either at random or by the
+  rank of θ + N(0, 2²). HEURISTIC: the rank is league-wide, not within team.
+- **collapse_years.** HEURISTIC: a simple contract counter. A length is drawn from the real distribution at entry
+  and whenever a contract runs out, and it counts down each season. It does not depend on talent.
+
+**The real RAPM level is a normalisation.** Each stint is five players at +1 against five at −1, so adding a constant
+to every player changes no prediction. The ridge therefore picks the solution with sum zero. The unweighted mean
+of real RAPM is 0.000 in every season. The possession-weighted mean is about +0.5 (0.49–0.59), which is itself
+evidence that minutes follow talent. The simulation has no such constraint, so a third variant subtracts each
+simulated season's mean RAPM.
+
+Unweighted quantiles over all player-seasons, averaged over seasons. Coverage counts the seasons in which the real
+quantile lies inside the 2.5–97.5% range of the 200 simulated leagues.
+
+| | Real | Possessions at random | By talent rank (η = 2) | Talent rank, recentred |
+|---|---|---|---|---|
+| Median | −0.13 | −0.06 | +0.19 | **−0.15** |
+| p90 − p50 | 2.79 | 2.60 | 2.81 | **2.82** |
+| p50 − p10 | 2.39 | 2.62 | 2.32 | **2.32** |
+| Coverage p10 / p50 / p90 (of 12) | | 10 / 11 / 11 | 2 / 0 / 6 | 11 / 10 / 11 |
+
+- **Recentred talent-rank minutes reproduce the real distribution**: its level, width, right skew and slightly
+  negative median, over 12 seasons with no re-anchoring.
+- **Random minutes get the level and width but not the shape.** The simulated distribution is symmetric and its
+  median sits at about 0.
+- **Talent-rank minutes without recentring sit about 0.35 too high.** Stars are shrunk less while poor players are
+  pulled toward 0, and nothing forces the mean back to 0.
+- This supports §6: minutes following talent explain both the skew and the negative median of real RAPM.
+- **Remaining gap.** The real p90 rises to 2.97 in 2014-15, above the range in every variant. It is one or two
+  seasons, read as noise for now.
+- **Implication for the environment.** θ is defined relative to the average active player, unweighted. If the
+  environment's minutes follow talent, simulated RAPM must be recentred the same way before any comparison with
+  the data.
+- **Caveats.**
+  - Parameters are the naive fit, not the bias-corrected ones (§6).
+  - Exits are scored on the belief (ENV_RECORD §9.3, V1).
+  - Being consistent with the data at η = 2 does not identify η.

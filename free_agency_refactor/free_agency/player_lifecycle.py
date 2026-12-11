@@ -23,10 +23,20 @@ from .utils import exit_risk
 from .useful_objects import talent_model
 
 
+def observe_season(state: LeagueState) -> None:
+    """End of season: the league observes this season's RAPM (simulated from true talent and the possessions
+    played) and updates its belief (Kalman update). Players with no possessions (e.g. free agents) skip this.
+    Afterwards BELIEF is the FILTERED talent of the season just played, the quantity the exit model was fit on,
+    so this runs before pick_retirees; player_update (aging etc.) runs after it."""
+    p = state.players
+    played = p[:, SEASON_POSS] > 0
+    p[played, BELIEF], p[played, BELIEF_VAR], _ = talent_model.measure_and_update(
+        p[played, RATING], p[played, BELIEF], p[played, BELIEF_VAR], p[played, SEASON_POSS], np.random)
+
+
 def player_update(state: LeagueState) -> None:
-    """End of season -> next season, for every player:
-      1. the league observes this season's RAPM (simulated from true talent and the possessions played) and
-         updates its belief (Kalman update); players with no possessions (e.g. free agents) skip this step;
+    """Season -> next season, for every player (after observe_season and pick_retirees):
+      1. the rookie flag is cleared for players who played;
       2. age + 1;
       3. true talent evolves (state-space transition, at the new age);
       4. the belief is carried into the new season (Kalman prediction).
@@ -35,8 +45,6 @@ def player_update(state: LeagueState) -> None:
     """
     p = state.players
     played = p[:, SEASON_POSS] > 0
-    p[played, BELIEF], p[played, BELIEF_VAR], _ = talent_model.measure_and_update(
-        p[played, RATING], p[played, BELIEF], p[played, BELIEF_VAR], p[played, SEASON_POSS], np.random)
     p[:, SEASON_POSS] = 0.0
     # In the data, is_rookie = "no NBA history at all": a player stops being a rookie once he has played.
     p[played, IS_ROOKIE] = 0.0
@@ -113,6 +121,7 @@ def churn_player_pool(state: LeagueState, retire_idx: np.ndarray) -> np.ndarray:
     """
     entrants = new_entrants(n_new_players=len(retire_idx))
     state.players[retire_idx] = entrants
+    state.draft_rights[retire_idx] = 0   # the rows now hold new people
     return retire_idx
 
 
@@ -159,9 +168,14 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
                          full_draft_order: list[str], rookie_idx: np.ndarray) -> None:
     """
     Assign freshly entered rookies (at `rookie_idx` in state.players) to
-    teams by draft order, across two rounds. Teams with a full roster or
-    insufficient cap space forfeit that pick -- the rookie stays on the
-    open market instead of being forced on.
+    teams by draft order, across two rounds.
+
+    Round 1: the pick gets a guaranteed rookie contract and a roster spot; a team with a full roster cuts a
+    player (find_cuttable_player) to make room.
+    Round 2: the pick gets no contract and no roster spot. He stays in the free-agent pool and the drafting team
+    holds exclusive rights to sign him during this offseason's free agency (state.draft_rights; cleared when
+    free agency ends, contracts.update_bird_at_the_end_of_free_agency). Guaranteeing all 60 picks filled
+    nearly every slot freed by expiring contracts before free agency opened.
 
     Deliberately takes `rookie_idx` as an argument rather than computing
     it itself: this makes the draft mechanics (the part with the cap/roster
@@ -182,10 +196,17 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
 
     pick_num = 0
     forfeited_picks = 0
-    for _round_num in range(2):
+    for round_num in range(2):
         for agent in full_draft_order:
             if pick_num >= n_rookies:
                 break
+
+            if round_num == 1:   # second round: exclusive signing rights, no contract
+                player_idx = sorted_rookie_idx[pick_num]
+                state.players[player_idx, DRAFT_PICK_NUMBER] = pick_num + 1
+                state.draft_rights[player_idx] = int(agent.split("_")[1]) + 1
+                pick_num += 1
+                continue
 
             is_roster_full = team_counts[agent] >= config.players_per_team
             # is_cap_broken = state.team_salaries[agent] + config.rookie_salary > config.salary_cap

@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import joblib
-from .constants import RATING, AGE, CONTRACT_LEN, IS_ROOKIE
+from .constants import BELIEF, AGE, CONTRACT_LEN, IS_ROOKIE
 import os
 from pathlib import Path
 
@@ -15,10 +15,12 @@ _exit_builder = joblib.load(_EXIT_DIR / "exit_feature_builder.joblib")
 
 def exit_risk(players: np.ndarray) -> np.ndarray:
     """P(this is the player's last NBA season), one value per row of state.players.
-    Uses TRUE talent theta: the model was fit on filtered theta as a regression-calibration proxy, so it
-    estimates P(exit | true talent)."""
+    Uses the league's BELIEF, as the model was fit: on filtered theta (E[theta | RAPM up to this season]).
+    Call it after player_lifecycle.observe_season, so the belief includes the season just played.
+    Scoring on true theta instead made exits select too hard on talent and the league's talent drift
+    upward over the episode (ENV_RECORD section 9)."""
     raw = pd.DataFrame({
-        "theta": players[:, RATING],
+        "theta": players[:, BELIEF],
         "AGE": players[:, AGE],
         "collapse_years": players[:, CONTRACT_LEN],
         "is_rookie": players[:, IS_ROOKIE].astype(int),

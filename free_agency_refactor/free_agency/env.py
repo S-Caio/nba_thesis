@@ -19,7 +19,7 @@ from .state import LeagueState, new_league_state, record_season_history, agent_t
 # from .contracts import handle_signing, contract_update, make_action_mask
 from .contracts import submit_offer, resolve_offers, contract_update, make_action_mask, compute_cap_projection
 from .rosters import rebuild_rosters, print_team_rosters
-from .player_lifecycle import player_update, run_rookie_draft
+from .player_lifecycle import observe_season, player_update, run_rookie_draft
 from .season_sim import generate_exact_nba_schedule
 from .season_runner import simulate_and_reward_season
 
@@ -181,6 +181,7 @@ class FreeAgencyEnv(AECEnv):
                 float(np.sum(self.league.teams[agent])),          
             )                                                      
 
+        observe_season(self.league)
         player_update(self.league)
         contract_update(self.league)
         rebuild_rosters(self.league, self.config)

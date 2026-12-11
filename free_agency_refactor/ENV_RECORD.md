@@ -301,3 +301,229 @@ Your decision: the env returns real units, and all scaling lives in the network 
   - `handle_signing` is dead code with different cap rules;
   - `make_worst_lineup_dict` returns the best lineup (unused);
   - `train_parallel.py` mixes old- and new-API leftovers.
+
+---
+
+## 7. Second-round picks: exclusive draft rights instead of guaranteed contracts (2026-12-06)
+- **Problem (eval diagnostics, `eval_scripts/plot_contracts.py`).**
+  - All 60 picks got guaranteed 4-year contracts and a roster spot. A full team cut a player to make room.
+  - About 2.2 contracts expire per team each season, and 2 rookies arrive per team. Teams therefore entered free
+    agency with 0.92 open slots on average, and 52% were already full.
+  - Only 8.6% of roster spots were filled through free agency. Re-signing was almost absent (0.7% of expiring
+    contracts).
+  - A runtime test that drafted only the first round tripled free-agency activity (25.6% of roster spots). It left
+    re-signing and season-to-season persistence nearly unchanged, so the crowd-out is real but is not the cause of
+    low persistence.
+- **Change.**
+  - Round 1 (picks 1–30) is unchanged.
+  - A round-2 pick gets no contract and no roster spot. He stays in the free-agent pool, and the drafting team holds
+    **exclusive rights** to sign him during that offseason's free agency.
+  - Files:
+    - `state.py`: new `LeagueState.draft_rights`, one team id per player row. It is kept outside `players`, so
+      observation shapes are unchanged.
+    - `player_lifecycle.py`: `assign_rookie_draft` sets the rights; `churn_player_pool` clears them for reused
+      rows.
+    - `contracts.py`: the mask blocks bids on another team's pick, and `submit_offer` rejects them. Rights are
+      cleared in `update_bird_at_the_end_of_free_agency`.
+    - `env_parallel.py`: passes the slot mapping to the mask, and handles the observed flag (below).
+- **To defend.**
+  - Rights last for **one offseason** only. An unsigned pick becomes an ordinary free agent next offseason. Real
+    draft rights last longer ("draft and stash"); this is the simple version.
+  - The holder bids on the normal salary and length grid under the normal cap rules. No one else may bid, so the
+    holder can sign him cheaply.
+  - **Observation:** the market's "I hold this player's Bird rights" flag now means "I hold rights to this player
+    (Bird or draft)". Same column, same shape.
+  - **Exit model:** a pick left unsigned all season has `collapse_years = 0` and `is_rookie = 1`. That's the
+    extrapolated region of §2.10 (risk ≈ 0.55), so many unsigned picks leave after one season.
+  - The current checkpoint was trained without this rule. It still runs, because shapes are unchanged, but its
+    behaviour under the rule isn't equilibrium behaviour. Retrain before drawing conclusions.
+- **Checked** with random legal actions over 27 drafts:
+  - exactly 30 picks with rights per draft, all unsigned at the draft;
+  - a pick is only ever signed by his holder, and bids by other teams are masked;
+  - all rights are cleared when free agency ends;
+  - observation shapes are unchanged.
+
+## 8. Own roster observed as a player matrix; 5-year contracts reserved for Bird rights (2026-12-06)
+- **Problem.**
+  - `my_team` held only the 10 beliefs. The agent could not see contract lengths, salaries or ages, so it could
+    not tell who was about to expire, and it could not plan a re-signing (open item in §6).
+  - Separately, diagnostics show almost no re-signing (0.7% of expiring contracts). The incumbent had no edge:
+    offers are ranked by salary × length, so good players were taken by whoever offered the longest maximum deal.
+    Simulated contracts for young players are also too long: 4–4.4 seasons, against about 2.5 in the 2012–18
+    contract data.
+- **Change 1: observation (`env_parallel.py`).**
+  - `my_team` is now a matrix of shape (players_per_team, N_OBS_PLAYER_COLS): one row per roster slot, best belief
+    first, in **the same row format as the market**.
+  - One helper, `_observed_players`, builds both the market and the roster. It replaces RATING with BELIEF and
+    turns BIRD_TEAM into the "I hold rights" flag. Empty slots are −1.
+- **Change 2: network (`training_utils/nn.py`).**
+  - The roster goes through the **same per-player encoder** (Conv1d) as the market. Its mean over filled slots
+    enters the trunk next to the market summary.
+  - CONTRACT_LEN (/5) and SALARY (/20) are new shared channels. They are 0 for free agents and informative for
+    the roster.
+  - The old flattened `my_team` beliefs were removed from the team features.
+  - Roster channels have sd 0.24–0.86 on real observations.
+  - **Widened** at your request, about 1.5× every width: player embedding 64→96, conv 64→96, hidden 128→192,
+    trunk 256→384. Depth is unchanged. About 362K weights (166K before widening). CPU inference is roughly 2×
+    slower, so use `--gpu` for eval rollouts.
+- **Change 3: contract rule (`contracts.py`, `constants.py`).**
+  - `LeagueConfig.bird_only_length = 5`: only the team holding a player's Bird rights may offer the longest
+    contract. Enforced in the mask and in `submit_offer`.
+  - This mirrors the NBA's extra year for the incumbent. It gives the incumbent an edge in the salary × length
+    ranking, and it shortens the maximum deal everyone else can offer.
+  - Second-round draft rights (§7) do not count as Bird rights here.
+- **Consequences.**
+  - The observation shape and the network changed, so **old checkpoints no longer load**. Retrain before running
+    the eval scripts again.
+  - Not run: an RLlib training smoke test.
+- **Checked:**
+  - one full episode with random legal actions: all observation shapes match the space; the `my_team` rows equal
+    the roster's contract data; 5-year offers are masked unless the bidder holds Bird rights; all 17 five-year
+    contracts signed went to Bird-rights holders;
+  - forward pass, value and backward pass on 90 real observations are finite.
+
+## 9. Season-dependent effort and the talent drift: diagnosis (2026-12-09, no env changes yet)
+- **Symptom (eval 26_12_08, 1,000 episodes).** Effort rises over the episode. In the weakest strength quintile, mean
+  effort is 0.43 in season 0, 0.49 in season 3 and 0.83 in season 9. True talent rises in every quantile over the
+  same seasons.
+
+### 9.1 The history inputs give away the season
+- `history_mask` is `min(season, 3)` ones, and `nn.py` feeds it and `has_history` straight into the team encoder.
+  The policy can therefore tell seasons 0, 1, 2 and 3+ apart.
+- None of the four history keys is used by the reward or the dynamics. They exist only in the observation.
+- This explains part of the gap between seasons 0–2 and 3, but not the rise from season 3 to 9: the inputs are
+  identical in every season from 3 on.
+- **Agreed fix, not done yet:**
+  - fill the history at reset: win pct ~ Beta(4, 4) iid per slot; team rating = current belief sum + Normal(0, σ),
+    a **HEURISTIC**;
+  - drop `history_mask` and `has_history`;
+  - first, a counterfactual eval of the current checkpoint with the history inputs filled in seasons 0–2.
+
+### 9.2 Why true talent rises: the exit side of the environment, not the talent model
+- **The transition matches the fit.** `useful_objects/talent_model.py` reproduces `initial_code/models/
+  state_space_rating.py` exactly. Under the fitted transition with no selection, a rookie entering at 23 (mean
+  −1.25) peaks at −0.26 at age 27 and falls to −1.9 by 36. The transition alone pushes the league down.
+- **The original model, replayed on the real panel, drifts down.** True θ was simulated with the fitted model, using
+  each player's real entry season, age and seasons played (50 replications). Mean true θ of players who played:
+  −0.07 (2006-07) → −0.54 (2017-18).
+  - Filtered θ in the data is flat at about −0.14 from 2007-08 on.
+  - So the real league is held level by **talent-based exits**. The talent model has no exit mechanism of its own; the
+    environment's exit rule sets the level.
+- **Turnover accounting.**
+
+| | Data (filtered θ, players who played) | Env, baseline (true θ, all 390 players) |
+|---|---|---|
+| Leave rate | 0.15 | 0.15 (exactly 60 a season) |
+| Mean of leavers | −1.00 | −1.51 |
+| Mean of entrants | −1.27 | −1.24 |
+| Level over the seasons | flat, −0.14 | −0.08 → +0.30 |
+
+  - In the data, leavers are better than entrants, so turnover pulls the mean down by about 0.04 a season. Stayers'
+    growth offsets this.
+  - In the environment the sign is flipped.
+- **The unsigned pool.** 24% of the environment's pool (about 93 players, mean θ −1.95) is unsigned all season and
+  stays in the pool. Such players have no counterpart in the data. They leave at 37–40% a season (risk extrapolated
+  at `collapse_years = 0`, §2.10) and make up about 60% of exits. Signed players leave at only 8%.
+- **The age profile at season 9 (rostered, true θ)** is far above the data at older ages: 34+ is at +0.90, against
+  about 0.02 in the data (filtered θ). Among veterans in the data, age explains only 0.5% of the variance in θ
+  (−0.23 at 22, +0.24 at 30, 0.02 at 36).
+
+### 9.3 Variant tests (current checkpoint, 150 ten-season episodes each, one mechanism patched per variant)
+- **Setup.** The policy is held fixed, so these show talent dynamics, not equilibrium behaviour. The runs
+  monkeypatched the code in-process; no repo file was changed.
+- **Variants.**
+  - V1: the exit model scored on BELIEF instead of true θ. It was fit on filtered θ.
+  - V2: players unsigned all season scored with `collapse_years = 1` instead of 0.
+  - V3: V1 + V2.
+  - V4: V3 + initial veterans' θ conditional on age (the data's veteran profile, quadratic, **diagnostic only**).
+  - V5: V3 + independent exits, each player with probability = risk. **Entrants = exits** keeps the pool at 390;
+    picks beyond 60 enter undrafted. This entry rule is a diagnostic choice, not decided.
+  - V6: V3 + V4 + V5.
+
+| Variant | Mean θ, all (season 0 → 9) | Mean θ, rostered | Mean of leavers | Exits per season |
+|---|---|---|---|---|
+| V0 baseline | −0.08 → 0.30 (+0.38) | 0.48 → 0.99 | −1.51 | 60 |
+| V1 belief | −0.08 → 0.15 (+0.23) | 0.48 → 0.86 | −1.29 | 60 |
+| V2 unsigned = 1 | −0.09 → 0.30 (+0.39) | 0.48 → 0.97 | −1.47 | 60 |
+| **V3 = V1 + V2** | −0.11 → 0.10 (**+0.21**) | 0.46 → 0.80 | −1.17 | 60 |
+| V4 = V3 + age vets | −0.11 → 0.09 (+0.20) | 0.46 → 0.80 | −1.16 | 60 |
+| V5 = V3 + independent exits | −0.11 → 0.22 (+0.33) | 0.45 → 0.83 | −1.11 | about 80 (21%) |
+| V6 = all | −0.08 → 0.21 (+0.29) | 0.48 → 0.82 | −1.10 | about 80 (21%) |
+
+- **Conclusions.**
+  - Scoring the exit model on belief is the only change that helps much: about 40% of the rise. It is also the
+    consistent choice (fit on filtered θ; decisions are made on perceived talent).
+  - The unsigned extrapolation and the age-conditional initial veterans barely matter.
+  - Independent exits make the drift *worse*. The 21% turnover makes the league younger, and young players grow
+    fast: an entrant gains about +0.45 in his first season.
+  - No variant is flat. Under V3 the level still rises about 0.02 a season and is still rising slightly at season 9.
+    The environment's stationary talent distribution is above the data's start.
+- **Open decisions.**
+  1. Adopt belief-based exit scoring.
+  2. How to make season 0 stationary:
+     - start from the environment's own stationary talent distribution, for example a policy-free talent and age
+       burn-in of the player pool;
+     - or change the entry and exit rules, so that the data's cross-section is stationary.
+  3. Comparing levels with the data is approximate. The environment's pool (390 players, 300 roster spots, a
+     persistent unsigned pool) is not the data's population (about 467 players who played a season).
+- **Files** (outside the repo): `~/scratch_talent_diag/` (`talent_variants.py`, `analyse.py`, `tv_out/*.parquet`).
+
+### 9.4 Change made: exits scored on the filtered belief (2026-12-09)
+- **Change.**
+  - `utils.exit_risk` scores on BELIEF instead of true θ (RATING).
+  - The Kalman measurement update was split out of `player_update` into a new `player_lifecycle.observe_season`.
+    `_setup_new_season` now runs `observe_season` → `pick_retirees` → `player_update`, so exits are scored on the
+    belief **including the season just played**: the filtered θ the exit model was fit on
+    (`initial_code/models/player_exit_model.py`, `theta = theta_filt`).
+  - `player_update` keeps the rest: clearing the rookie flag (after scoring, since the model uses rookie status at t),
+    aging, evolution and the prediction step.
+  - Legacy `env.py` calls `observe_season` before `player_update`, so its behaviour is unchanged.
+- **Not changed.** Unsigned players are still scored at `collapse_years = 0`. Exits are still exactly 60.
+- **Check.** 20 episodes of the 26_12_08 checkpoint on the new code: mean θ of all players −0.07 → 0.18, leavers
+  −1.33, matching V1 within noise.
+- **Previous run (job 22328158, 8,394 iterations, ended at the 20 h limit).**
+  - Entropy fell from 3.8 to about 0.30 by iteration ~5,000 and stayed there.
+  - Value explained variance plateaued at about 0.65 from iteration ~1,000, with mild drift after 6,000 (value loss
+    0.12 → 0.15).
+  - Episode return was flat throughout (62–64). It is uninformative here, since win pct sums to a constant across
+    the league.
+  - In the 200-iteration evaluations, win-pct spread was higher in seasons 0–2 than in 3+ from iteration ~400 on.
+  - So convergence was at about 5,000–6,000 iterations.
+- **Backups.** Checkpoint `rllib_checkpoints/saves_26_12_08_true_theta_exits/`; evaluation CSV
+  `logs/run_training/eval_win_pct_22328158.csv`.
+- **New training run:** job 22382992 (from scratch; observation and network unchanged; history fix not included).
+
+### 9.5 Change made: the history window starts full (2026-12-09)
+- **Change.**
+  - `state.new_league_state` draws the past seasons at creation: win pct ~ Beta(4, 4), and team rating (belief sum)
+    ~ N(5.5, 3.8²), iid per slot. **HEURISTIC**: the rating parameters are full-roster belief sums in the 26_12_08
+    eval, seasons 3+.
+  - "Current belief sum + noise" was dropped: at reset a team holds only its endowment (0–10 players), so the sum
+    is about half a roster.
+- **Removed.**
+  - `has_history` and `history_mask` are gone from the observation space and `observe()`, with
+    `_compute_history_mask`.
+  - In `nn.py`, both keys are gone from `TEAM_KEYS`, along with the mask multiply.
+  - `team_has_history` stays in the state; it is harmless.
+- **Not done:** the counterfactual eval on the old checkpoint (skipped at your request).
+- **Checked:**
+  - a full random-action episode: observation keys and shapes match the space; the window is full of draws at
+    reset; each real season replaces one draw;
+  - the network's forward and backward passes are finite.
+- **Consequence.** Old checkpoints no longer load: the team input is 4 numbers shorter.
+- **Training:** job 22383147, with §9.4 and §9.5 (job 22382992 was cancelled).
+- **Possible avenue, not adopted: drop the history inputs entirely.**
+  - **Why.**
+    - `win_pct_history` and `rating_history` are not used by the reward or the dynamics. With the draws they are
+      noise in the early seasons.
+    - A purely Markov policy (actions depend only on the payoff-relevant state, as in Maskin–Tirole) needs no
+      heuristic and is easier to defend.
+  - **Tanking can still be learned.** The return carries the delayed payoff from a pick, and the current state
+    carries its consequence: the rookie in `my_team`, with his pick number. A rookie's belief is only the age prior,
+    so the pick-number column is what reveals his value.
+  - **When history would become payoff-relevant:** multi-season lottery odds, anti-tanking penalties, traded
+    future picks. Then the exact quantity should be observed as state, not a generic history.
+  - **Rejected alternative: a recurrent (GRU/LSTM) policy.** Its zero initial state is a clock of its own and can
+    count seasons, so season dependence would likely grow. It is history-dependent by design, and needs a stateful
+    module and sequence batching.
+  - **Cost of switching:** delete the two keys from the observation and `TEAM_KEYS`, then retrain.

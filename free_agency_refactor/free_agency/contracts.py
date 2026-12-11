@@ -44,7 +44,7 @@ def decode_flat_action(action_idx: int, config: LeagueConfig) -> tuple[int, int,
     return int(player_idx), int(salary_idx), int(length_idx)
 
 
-def make_action_mask_free_agency(state, config, team, free_agent_market):
+def make_action_mask_free_agency(state, config, team, free_agent_market, free_agent_mapping):
     salary = state.team_salaries[team]
     team_id = agent_to_team_id(team)
 
@@ -63,6 +63,10 @@ def make_action_mask_free_agency(state, config, team, free_agent_market):
         (under_cap) | (is_min_contract) | (has_bird)
     ) 
 
+    # The longest contract is reserved for the incumbent (Bird rights)
+    length_values = config.contract_lengths[action_map_rs[:, ACTION_CONTRACT_LENGTH]]
+    salary_mask = salary_mask & ((length_values < config.bird_only_length) | has_bird)
+
     # Check to see if signing the player doesn't take the team above the maximum number of players
     num_players = roster_size(state, team)
     if num_players + 1 <= config.players_per_team:
@@ -73,6 +77,11 @@ def make_action_mask_free_agency(state, config, team, free_agent_market):
 
     # Check if spot in free agency is actually invalid
     player_exists_mask = np.where(free_agent_market[player_id_actions, TEAM] != INVALID_MARKER, 1, 0)
+
+    # Second-round picks: only the team holding the draft rights may bid on them
+    slot_rights = np.where(free_agent_mapping >= 0, state.draft_rights[free_agent_mapping], 0)
+    rights_ok = (slot_rights == 0) | (slot_rights == team_id)
+    player_exists_mask = player_exists_mask & rights_ok[player_id_actions]
 
     # Check to see if player is in the market
     # player_id_actions = action_map_rs[:, ACTION_PLAYER_ID].astype(int)
@@ -88,9 +97,9 @@ def make_action_mask_free_agency(state, config, team, free_agent_market):
 
     return mask_all
 
-def make_action_mask(state, config, team, free_agent_market):
+def make_action_mask(state, config, team, free_agent_market, free_agent_mapping):
     if (state.phase == FREE_AGENCY_PHASE).all(): # Free Agency
-        action_mask = make_action_mask_free_agency(state, config, team, free_agent_market)
+        action_mask = make_action_mask_free_agency(state, config, team, free_agent_market, free_agent_mapping)
         phase_illegal_actions = np.zeros(config.n_lineup_options)
 
         action_mask = np.append(action_mask, phase_illegal_actions)
@@ -204,7 +213,13 @@ def submit_offer(state, config, agent, action, free_agent_mapping) -> bool:
     if state.players[player_id, TEAM] != FREE_AGENT_MARKER:
         return _reject(config, f"{ctx}: player already signed by team {state.players[player_id, TEAM]}")
 
+    rights = state.draft_rights[player_id]
+    if rights != 0 and rights != agent_to_team_id(agent):
+        return _reject(config, f"{ctx}: draft rights held by team {rights}")
+
     has_bird = state.players[player_id, BIRD_TEAM] == agent_to_team_id(agent)
+    if config.contract_lengths[contract_len_idx] >= config.bird_only_length and not has_bird:
+        return _reject(config, f"{ctx}: {config.bird_only_length}-year contracts need Bird rights")
     is_min_contract = offered_salary == config.salary_ranges[0]
     payroll = state.team_salaries[agent]
     if payroll + offered_salary > config.salary_cap and not (is_min_contract or has_bird):
@@ -286,10 +301,12 @@ def contract_update(state: LeagueState) -> None:
 
 def update_bird_at_the_end_of_free_agency(state: LeagueState) -> None:
     """
-    If player remains unsigned at the end of Free Agency, BIRD rights are gone
+    If player remains unsigned at the end of Free Agency, BIRD rights are gone, and so are the draft rights to
+    unsigned second-round picks (they become ordinary free agents next offseason).
     """
     unsigned_mask = state.players[:, CONTRACT_LEN] == 0
     state.players[unsigned_mask, BIRD_TEAM] = 0.0
+    state.draft_rights[:] = 0
 
 
 def compute_cap_projection(league: LeagueState, agent: str, horizon: int) -> np.ndarray:
