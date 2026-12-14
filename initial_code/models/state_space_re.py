@@ -1,9 +1,10 @@
 #%%
-# State-space talent model used by the simulation (adopted 2026-12-11, STATE_SPACE_RECORD section 15): the RAPM-only
-# model of state_space_rating.py with (i) separate entry priors for drafted rookies and undrafted entrants and
-# (ii) a player random effect mu_i. This script fits it and writes the exports (theta_filtered.csv,
-# state_space_params.json, the undrafted entry-age sampler). state_space_rating.py keeps the benchmarks and checks
-# of the RAPM-only model; its export section is switched off.
+# State-space talent model used by the simulation. Since 2026-12-13 (user decision, STATE_SPACE_RECORD section 18):
+# MODEL B = the RAPM-only model of state_space_rating.py with separate entry priors for drafted rookies and undrafted
+# entrants, and NO player random effect (sigma_mu^2 = 0). Model C (B + random effect mu_i, adopted 2026-12-11,
+# record section 15) was dropped; its exports are backed up as *_model_c_backup.*. This script fits B and writes the
+# exports (theta_filtered.csv, state_space_params.json, the entry-age samplers). state_space_rating.py keeps the
+# benchmarks and checks of the pooled-prior model A; its export section is switched off.
 #
 #   theta_{t+1} = c + rho*theta_t + (1-rho)*mu_i + b1(age-27) + b2(age-27)^2 + w,   w ~ N(0, tau2)
 #   RAPM_t = s*theta_t + s*u,  s = poss/(poss+k),  u ~ N(0, sigma2/poss)
@@ -11,15 +12,16 @@
 #     drafted rookie    (draft_year >= 2006)                   m = a0 + a1(age-22),  P = Pr
 #     undrafted entrant (undrafted, first seen after 2006-07)  m = u0 + u1(age-22),  P = Pu
 #     others (in the league in 2006-07, or drafted before 2006 and first seen later)   m = mv, P = Pv
-# The state is (theta, mu); the filter is exact. Applied once per season, also through missed seasons.
+# MU SWITCHED OFF: the exported fit has smu2 = 0, so mu_i = 0 and the (theta, mu) filter below is exactly the scalar
+# filter of model B (P12 = P22 = 0). The mu code is kept, not deleted, because the simulation's talent model
+# (free_agency/useful_objects/talent_model.py) carries the same (theta, mu) belief and reduces to B the same way.
+# Why mu_i was dropped (record sections 11, 15): weakly identified (flat profile for smu2 in 1-3), Pu at its boundary
+# under C, and it changes no output that matters (star persistence, game test, lag correlations).
 #
 # HEURISTIC (rookie flag, as before): undrafted players first seen after 2006-07 count as entrants; some of them
 #   are returnees.
-# KNOWN WEAKNESSES (record section 15): mu_i is weakly identified (the profile is flat for smu2 in 1-3); Pu sits at
-#   its boundary (0: the undrafted entry spread is all "permanent"); recovery of log Pr fails in some replications.
-#   The random effect does not increase simulated star persistence. Adopted by the user's decision.
 #
-# Run from initial_code/models/: python state_space_re.py   (about 5 minutes)
+# Run from initial_code/models/: python state_space_re.py   (about 2 minutes)
 import json
 import shutil
 import sys
@@ -137,15 +139,13 @@ def fit(names, se=True, x0=None):
 
 
 #%%
-# ---------- FIT (B for the LR test, C is the model) ----------
-fB = fit(BASE, se=False)
-fC = fit(NAMES, x0=dict(fB["est"]))
-P_ = fC["p"]
-lr = 2 * (fC["loglik"] - fB["loglik"])
-print(f"Model B (split priors): loglik {fB['loglik']:.2f}.  Model C (+ mu_i): loglik {fC['loglik']:.2f}, "
-      f"converged {fC['conv']}.  LR {lr:.2f}, p = {0.5 * stats.chi2.sf(lr, 1):.3g} (50:50 mixture)")
-assert abs(kalman({**fB["p"], "smu2": 1e-12}) - fB["loglik"]) < 1e-6, "C with smu2 = 0 must reproduce B"
-tab = pd.DataFrame({"est": fC["est"], "se": fC["se"]})
+# ---------- FIT: model B (no random effect; the model exported since 2026-12-13) ----------
+fB = fit(BASE)
+P_ = fB["p"]                                  # unpack sets smu2 = 0
+print(f"Model B (split priors, no mu_i): loglik {fB['loglik']:.2f}, converged {fB['conv']}  "
+      f"(record section 15: -11131.4)")
+assert abs(kalman({**P_, "smu2": 1e-12}) - fB["loglik"]) < 1e-6, "the (theta, mu) filter with smu2 -> 0 must be B"
+tab = pd.DataFrame({"est": fB["est"], "se": fB["se"]})
 tab["natural"] = [np.exp(e) if n.startswith("log_") else e for n, e in zip(tab.index, tab["est"])]
 print(tab.round(4).to_string())
 

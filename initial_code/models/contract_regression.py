@@ -3,6 +3,7 @@
 # compares ordered logit, multinomial logit and random forest out of fold, then refits the
 # random forest on all data and saves it with its preprocessing for the simulation.
 # Reads contract_data_merged_cleaned.csv (built by processing/build_contract_table.py).
+import sys
 import numpy as np
 import pandas as pd
 from statsmodels.miscmodels.ordinal_model import OrderedModel
@@ -28,7 +29,9 @@ fit_df["is_rookie_undrafted"] = fit_df["is_rookie"] * fit_df["undrafted"]
 #%% Target selection
 # "collapse_years"  : years until contract collapse (original task)
 # "salary_category" : salary bucket, same features PLUS collapse_years as an extra predictor
-TARGET = "salary_category"
+# Optional command-line override: python contract_regression.py collapse_years. Only these two values are accepted,
+# so an interactive kernel's own argv (e.g. "--f=kernel.json") falls back to the default.
+TARGET = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in ("collapse_years", "salary_category") else "salary_category"
 # Low -> high order of the target's categories. Required when the target is not numeric
 # (e.g. ["min", "low", "mid", "high", "max"]); leave None for numeric targets.
 TARGET_ORDER = None

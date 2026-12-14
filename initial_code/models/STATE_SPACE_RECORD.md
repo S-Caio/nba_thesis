@@ -812,3 +812,66 @@ on this.
 - Spearman with pick: filtered μ −0.04, peak θ_filt −0.31, career-mean θ_filt −0.19, career possessions −0.53,
   entry age +0.54.
 - Filtered μ among drafted players has SD 0.72, against a prior SD of 1.44 (heavy shrinkage).
+
+## 18. Back to model B (no random effect); league-rank predictors in the exit model (2026-12-13)
+**Decision (user, 2026-12-13): μ_i dropped. The exported model is B** (split drafted/undrafted entry priors, no
+random effect; §15). `state_space_re.py` now fits and exports B only. The (θ, μ) code is kept, with σ_μ² = 0, so
+that filter is exactly B. The env's `talent_model.py` reduces to B the same way, so no env code changed. Log:
+`results/state_space_B_run_22524717.log`.
+- B reproduces §15: loglik −11131.41, ρ 0.914, τ² 1.22, a0 / a1 / Pr −1.40 / 0.10 / 4.09, u0 / u1 / Pu
+  −1.99 / 0.35 / 1.53 (Pu is now off its boundary), mv / Pv 0.11 / 5.66, P0_vet_belief 2.157.
+- Backups of the model C exports: `data/processed/*_model_c_backup.*`,
+  `samplers/talent_model/state_space_params_model_c_backup.json`, `samplers/player_exit_model/backup_model_c/`
+  and `samplers/backup_model_c_contracts/`.
+- Exit table, exit model (θ_c specification) and contract table/forests refitted on B. Exit θ coefficient: −0.41
+  per point (−0.40 under C).
+
+**League-rank predictor (user request).** `build_exit_table.py` adds `theta_pct`: the within-season percentile of
+θ_filt among all players who played, unweighted, average ties, rank / n. Out-of-fold temporal CV on 2014–2016
+(n = 1,413; log `results/player_exit/exit_run_22524751.log`; figure `results/player_exit/exit_by_talent_decile.png`).
+All specifications are logits with age, age², collapse_years and is_rookie.
+
+| Specification | log loss | Brier |
+|---|---|---|
+| base rate | 0.4473 | 0.1374 |
+| θ_c (current) | **0.3411** | **0.1045** |
+| percentile, linear | 0.3426 | 0.1047 |
+| quintile dummies | 0.3430 | 0.1047 |
+| θ_c + percentile | 0.3414 | 0.1046 |
+| RF on θ_c set | 0.3468 | 0.1069 |
+| own RAPM + possessions (not usable in the env) | 0.2674 | 0.0836 |
+
+- **Rank adds nothing over level in the data.** Within a season the percentile is a monotone transform of θ_c
+  (Spearman 0.999). Across 2012–2016 the league's θ distribution barely moves, so the two cannot be told apart. They
+  differ only if the simulated league's talent level or spread drifts. There, the choice is a modelling assumption
+  (exits are competition for a fixed number of roster spots), not something these data identify.
+- **The missing information is playing time, not rank.** The observed exit rate by talent decile is non-monotone:
+  0.29, 0.21, 0.21, 0.25, 0.24, then down to 0.007. Every θ model under-predicts deciles 4–5 (about 0.19 against
+  0.24) and over-predicts decile 1 (0.34 against 0.29).
+  - Deciles 3–5 hold many low-possession players whose belief sits near the prior mean (27–37% below 500
+    possessions).
+  - Within deciles 4–6, exit is 0.55 below 500 possessions and 0.07 above 1,500.
+  - Possessions remain excluded on purpose (agents choose them in the env).
+
+**Possessions added to the exit model (user decision, 2026-12-13; exit model ONLY, not the talent or contract
+models).** Same CV (log `results/player_exit/exit_poss_run_22525283.log`):
+
+| θ_c + controls, plus | log loss | Brier |
+|---|---|---|
+| nothing (previous model) | 0.3411 | 0.1045 |
+| **possessions, linear (exported)** | **0.2683** | **0.0838** |
+| possessions + possessions² | 0.2671 | 0.0836 |
+| log possessions | 0.2778 | 0.0858 |
+
+- Linear was chosen for simplicity. The square adds 0.001, and linear needs no rule for 0 possessions (data minimum
+  1.5).
+- Exported coefficients, per unit:
+  - θ_c −0.17 (was −0.41: minutes follow talent, so possessions absorb part of the talent signal);
+  - −1.21 per 1,000 possessions;
+  - rookie +0.16 (was +1.18);
+  - collapse_years −0.95.
+- The middle-decile shortfall is mostly gone (decile 5: 0.19 predicted, 0.24 observed; decile 1: 0.26 against
+  0.29).
+- **Env scale check.** The env credits 5 × slot weight × 82 × 93 possessions: 5,343 for the top slot down to 349 for
+  slot 15. The data have p95 5,264 and p5 79. The env has no very short seasons (injuries, mid-season signings), so
+  played-player exit risk is lower there.

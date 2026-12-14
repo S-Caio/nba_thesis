@@ -40,6 +40,14 @@ league_mean = all_played.groupby("season").apply(lambda g: np.average(g["theta_f
 print("Possession-weighted league mean of theta_filt by season:\n", league_mean.round(3))
 exit_table["theta_c"] = exit_table["theta_filt"] - exit_table["season"].map(league_mean)
 
+# League RANK (user request 2026-12-13): theta_pct = percentile of theta_filt within its season among ALL players who
+# played (same population as the league mean), unweighted, average rank for ties, rank / n in (0, 1]. Comparison only:
+# the exported exit model does NOT use it (STATE_SPACE_RECORD section 18). If a rank model is ever adopted, the
+# simulation's free_agency/utils.exit_risk must compute it with this identical formula.
+all_played["theta_pct"] = all_played.groupby("season")["theta_filt"].rank(method="average", pct=True)
+exit_table = exit_table.merge(all_played[["player_id", "season", "theta_pct"]], on=["player_id", "season"],
+                              how="left", validate="one_to_one")
+
 contracts = pd.read_csv("../data/processed/contract_data_merged_cleaned.csv")
 contracts = contracts[["season", "player", "collapse_years", "salary_category", "is_rookie"]]
 
