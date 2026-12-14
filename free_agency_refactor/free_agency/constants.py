@@ -34,14 +34,22 @@ BELIEF_MU = 13
 BELIEF_MU_VAR = 14
 BELIEF_COV = 15
 BELIEF_COLS = [BELIEF, BELIEF_MU, BELIEF_VAR, BELIEF_MU_VAR, BELIEF_COV]   # talent_model belief tuple order
+# Restricted free agency (2026-12-14): 1 for a first-round pick from his rookie contract until he signs his next
+# contract, is cut, or ends a free agency unsigned (contracts.resolve_offers). OBSERVED by the agents.
+RFA_ELIGIBLE = 16
+# Persistent player id (2026-12-14): unique within an episode, assigned when a player is created (state.assign_uids).
+# Rows of `players` are reused for new people; the id is not. For evaluation logging only: NOT observed by the agents.
+PLAYER_UID = 17
 
 # ALWAYS REMEMBER TO UPDATE IF 
 COLS = [RATING, AGE, DRAFT_PICK_NUMBER, IS_ROOKIE, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM,
-        BELIEF, BELIEF_VAR, SEASON_POSS, MU, BELIEF_MU, BELIEF_MU_VAR, BELIEF_COV]
+        BELIEF, BELIEF_VAR, SEASON_POSS, MU, BELIEF_MU, BELIEF_MU_VAR, BELIEF_COV, RFA_ELIGIBLE, PLAYER_UID]
+assert COLS == list(range(len(COLS))), "column ids must be 0..n-1"
 N_PLAYER_COLS = len(COLS)
 # Columns of a player row the agents observe (free-agent market): RATING is replaced by BELIEF there, and the
-# BELIEF / SEASON_POSS columns and the random-effect columns are dropped.
-OBS_PLAYER_COLS = [c for c in COLS if c not in (BELIEF, SEASON_POSS, MU, BELIEF_MU, BELIEF_MU_VAR, BELIEF_COV)]
+# BELIEF / SEASON_POSS columns, the random-effect columns and the persistent id are dropped.
+OBS_PLAYER_COLS = [c for c in COLS if c not in (BELIEF, SEASON_POSS, MU, BELIEF_MU, BELIEF_MU_VAR, BELIEF_COV,
+                                                PLAYER_UID)]
 N_OBS_PLAYER_COLS = len(OBS_PLAYER_COLS)
 
 # Possessions a team plays per game. HEURISTIC: about 93 in our own play-by-play count (2006-18); a 38-minute
@@ -117,11 +125,26 @@ class LeagueConfig:
     # Contracts this long are only open to the team holding the player's Bird rights (incumbent advantage,
     # as in the NBA, where only the incumbent can offer the extra year)
     bird_only_length: int = 5
+    # Minimum-salary contracts last at most this many seasons (user decision 2026-12-13; NBA rule: the minimum
+    # salary exception allows at most 2 years). Real minimum deals average 2.1 years; the sim's were 4.1.
+    min_salary_max_length: int = 2
 
     # Rookie draft
     rookie_contract_len: int = 4
     rookie_salary: int = 5
+    draft_horizon: int = 6   # seasons of expected talent the draft board sums (player_lifecycle.draft_value)
     n_new_entrants_per_season: int = 60
+
+    # Start of an episode (state.initial_endowment): players handed out per team IN EXPECTATION (multinomial over
+    # teams, redrawn if a team would exceed its roster). Was players_per_team // 2 = 7 until 2026-12-11.
+    initial_players_per_team: int = 10
+    # Slots in the free-agent market (the action space and the policy network depend on it). Kept at 240, its value
+    # before 2026-12-11 (= 450 - 7 * 30), now decoupled from the initial endowment.
+    free_agent_market_size: int = 240
+    # Players beyond the 450 roster slots (2026-12-11, user decision): a pool of at least 30 unsigned free agents.
+    # The data have 441-492 players who played per season. Without it the draft could fail to find room when few
+    # contracts expired (ENV_RECORD section 11.6).
+    unsigned_headroom: int = 30
 
     # Season simulation
     # season_noise_scale: float = 0.7
@@ -134,7 +157,7 @@ class LeagueConfig:
 
     @property
     def n_free_agents(self) -> int:
-        return self.n_players - ((self.players_per_team // 2) * self.n_teams)
+        return self.free_agent_market_size
 
     def __post_init__(self):
         assert self.players_per_team == ROSTER_SLOTS, "lineups are defined for ROSTER_SLOTS slots"
@@ -148,9 +171,10 @@ class LeagueConfig:
 
     @property
     def n_players(self) -> int:
-        # 2026-12-11: no unsigned pool. The league has exactly as many players as roster slots; free agency ends
-        # only when every roster is full (contracts.make_action_mask_free_agency, env._league_ready).
-        return self.n_teams * self.players_per_team
+        # Roster slots plus a small unsigned pool (unsigned_headroom). Free agency ends only when every roster is
+        # full (contracts.make_action_mask_free_agency, env._league_ready), so at least unsigned_headroom players are
+        # free agents at every season end and the draft can always make room (player_lifecycle.churn_player_pool).
+        return self.n_teams * self.players_per_team + self.unsigned_headroom
 
     @property
     def n_free_agency_actions(self) -> int:

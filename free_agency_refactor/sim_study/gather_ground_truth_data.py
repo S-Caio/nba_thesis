@@ -2,7 +2,7 @@
 gather_ground_truth_data.py
 
 Roll out the ground-truth policy (trained by train_ground_truth.py at the parameters in params_ground_truth.py)
-and write the same three tables as eval_scripts/rollout.py (team_seasons, decisions, players) to
+and write the same four tables as eval_scripts/rollout.py (team_seasons, decisions, players, rapm) to
 sim_study/generated_data/gt/. All the rollout logic lives in eval_scripts/rollout.py; this file only points it at
 the ground-truth checkpoint and parameters.
 

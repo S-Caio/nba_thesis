@@ -16,7 +16,7 @@ import pprint
 
 from .constants import LeagueConfig, N_PLAYER_COLS, N_OBS_PLAYER_COLS, OBS_PLAYER_COLS, RATING, BELIEF, BIRD_TEAM, HISTORY_WINDOW, CAP_HORIZON, TEAM, AGE, POTENTIAL, LINEUP_OPTIONS, RS_PHASE, FREE_AGENCY_PHASE
 from .state import LeagueState, new_league_state, record_season_history, agent_to_team_id, initial_endowment
-from .contracts import submit_offer, resolve_offers, contract_update, make_action_mask, compute_cap_projection, make_free_agent_market_and_mapping, FREE_AGENT_MARKER, occlude_column, update_bird_at_the_end_of_free_agency
+from .contracts import submit_offer, resolve_offers, resolve_matches, has_pending_sheets, contract_update, make_action_mask, compute_cap_projection, make_free_agent_market_and_mapping, FREE_AGENT_MARKER, occlude_column, update_bird_at_the_end_of_free_agency
 from .rosters import rebuild_rosters, print_team_rosters, roster_size
 from .player_lifecycle import observe_season, player_update, run_rookie_draft, accumulate_possessions, pick_retirees
 from .season_sim import generate_exact_nba_schedule
@@ -243,12 +243,16 @@ class FreeAgencyEnv(ParallelEnv):
         return observations, rewards, terminations, truncations, infos
 
     def free_agency_flow(self, actions, current_agents):
-        # Submit actions for active agents
-        for agent, action in actions.items():
-            if agent in current_agents:
-                submit_offer(self.league, self.config, agent, action, self.free_agent_mapping)
-
-        resolve_offers(self.league, self.config, self.np_random)
+        if has_pending_sheets(self.league):
+            # Matching step (Bird matching, 2026-12-13): only Bird holders with pending offer sheets act
+            resolve_matches(self.league, self.config,
+                            {a: act for a, act in actions.items() if a in current_agents}, self.free_agent_mapping)
+        else:
+            # Submit actions for active agents
+            for agent, action in actions.items():
+                if agent in current_agents:
+                    submit_offer(self.league, self.config, agent, action, self.free_agent_mapping)
+            resolve_offers(self.league, self.config, self.np_random)
         self.free_agents, self.free_agent_mapping = make_free_agent_market_and_mapping(self.league, self.config)
         self.ages = self.calculate_ages()
         self.n_players_z = self.players_relative()
@@ -257,7 +261,7 @@ class FreeAgencyEnv(ParallelEnv):
         self.playing_iter_counter = 0
         rebuild_rosters(self.league, self.config)
 
-        if self._league_ready():
+        if self._league_ready() and not has_pending_sheets(self.league):
             # self._run_season_boundary()  # may overwrite self.terminations, keyed over possible_agents
             update_bird_at_the_end_of_free_agency(self.league) # Bird players that weren't resigned are relinquished
             self.league.phase = RS_PHASE

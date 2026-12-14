@@ -25,6 +25,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from tube_plot import tube
 from plotnine import (aes, annotate, element_text, facet_wrap, geom_abline, geom_boxplot, geom_errorbar,
                       geom_hline, geom_line, geom_point, geom_rect, ggplot, labs, scale_color_manual, theme,
                       theme_minimal)
@@ -34,6 +35,7 @@ _ap = argparse.ArgumentParser()
 _ap.add_argument("--data", default=str(project_root / "generated_data/eval"))
 DATA = Path(_ap.parse_args().data)
 REAL = project_root.parent / "initial_code/data/processed/nba_team_historical_percentiles.csv"
+REAL_RAPM = project_root.parent / "initial_code/data/processed/own_rapm_entries.csv"
 REAL_SEASONS = ("2006-07", "2017-18")   # estimation window of the talent / exit models
 REAL_LABEL = "real NBA 2006-18"
 # Relocated / renamed franchises, so season-to-season pairs (rank persistence) follow the franchise
@@ -246,6 +248,20 @@ talent["stat"] = pd.Categorical(talent["stat"], ["p10", "p50", "p90", "max"])
 for pool, g in talent.groupby("pool"):
     save(traces(g, "theta", f"True talent over seasons ({pool})", "theta (RAPM scale)", facet="stat"),
          "talent", f"talent_quantiles_{pool.replace(' ', '_')}", width=10, height=7)
+
+# Tubes. theta: how the whole pool's talent trends (no real counterpart: real theta is unobserved).
+# RAPM: simulated vs real, like for like (players who played that season). Real RAPM has mean exactly 0 each season
+# (ridge sum-zero normalisation), so the second panel subtracts each simulated league-season's mean RAPM likewise.
+save(tube(players, "rating", "True talent over seasons, all players in the pool", "theta (RAPM scale)"),
+     "talent", "talent_tube", width=9, height=5.5)
+if (DATA / "rapm.parquet").exists():   # written by rollout.py since 2026-12-14
+    rapm = pd.read_parquet(DATA / "rapm.parquet")
+    centred = rapm.assign(rapm=rapm["rapm"] - rapm.groupby(["episode", "season"])["rapm"].transform("mean"))
+    both = pd.concat([rapm.assign(panel="raw"), centred.assign(panel="recentred to mean 0 per league-season")])
+    real_rapm = pd.read_csv(REAL_RAPM).query("season >= @REAL_SEASONS[0] and season <= @REAL_SEASONS[1]")
+    save(tube(both, "rapm", "Season RAPM of players who played: simulated vs real", "RAPM (points per 100 poss.)",
+              real=real_rapm.rename(columns={"rapm": "value"})),
+         "talent", "rapm_tube", width=13, height=5.5)
 
 other = (players.groupby(["episode", "season"])
          .agg(mean_age=("age", "mean"), belief_error_mean=("belief_error", "mean"),

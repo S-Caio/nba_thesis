@@ -21,4 +21,5 @@ $PY -u eval_scripts/rollout.py --episodes "$N_EPISODES" --gpu "$@"
 $PY -u eval_scripts/plot_league.py
 $PY -u eval_scripts/plot_lineups.py
 $PY -u eval_scripts/plot_contracts.py
+$PY -u eval_scripts/plot_draft.py
 echo "Done, $(date)"

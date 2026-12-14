@@ -2,12 +2,14 @@
 rollout.py
 
 One Monte Carlo pass of the trained policy through the league. Everything the eval plots need is recorded in a
-single rollout and written to three flat tables in OUT_DIR:
+single rollout and written to four flat tables in OUT_DIR:
 
   team_seasons.parquet  one row per (episode, season, team): season outcome, strength, payroll
   decisions.parquet     one row per (episode, season, regular-season pick, team): lineup choice, the state at
                         the pick, and expected vs realised wins over the games that pick governs
   players.parquet       one row per (episode, season, player in the pool): true talent, belief, age, team
+  rapm.parquet          one row per (episode, season, player who played): the season's simulated RAPM, read at
+                        the season's end, before retirements (diagnostics only; agents never see it)
 
 Snapshots (players, payroll, strength) are taken at the first regular-season pick of each season: free agency
 and the draft are over, and rosters stay fixed until the season ends.
@@ -35,7 +37,7 @@ project_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(project_root))
 
 from free_agency.constants import (AGE, BELIEF, CONTRACT_LEN, DRAFT_PICK_NUMBER, SALARY, LINEUP_OPTIONS, MODEL_BEST_LINEUP, RATING, RS_PHASE, TEAM,
-                                   WEIGHTS)
+                                   WEIGHTS, PLAYER_UID, RFA_ELIGIBLE)
 from free_agency.env_parallel import FreeAgencyEnv
 from free_agency.lineups import decode_lineup_action
 from free_agency.season_runner import PLAYOFF_CUTOFF, effective_lineup
@@ -104,6 +106,8 @@ class Sampler:
             "team": p[:, TEAM].astype(int) - 1,   # -1 = free agent (TEAM is 1-indexed, 0 = unsigned)
             "contract_len": p[:, CONTRACT_LEN], "salary": p[:, SALARY],   # seasons left incl. this one; $M
             "draft_pick": p[:, DRAFT_PICK_NUMBER],
+            # Persistent id (rows are reused for new people; the id is not) and restricted-free-agent flag
+            "uid": p[:, PLAYER_UID].astype(np.int64), "rfa": p[:, RFA_ELIGIBLE].astype(np.int8),
         })
         filled = {t: lg.team_player_ids[t] >= 0 for t in teams}
         best = {t: MODEL_BEST_LINEUP for t in teams}
@@ -132,7 +136,7 @@ class Sampler:
         teams = envs[0].possible_agents
         n_teams = len(teams)
 
-        team_seasons, decisions, players = [], [], []
+        team_seasons, decisions, players, rapm = [], [], [], []
         current = [None] * n        # team rows of the season being played, per env
         active = list(range(n))
 
@@ -207,16 +211,19 @@ class Sampler:
                             row["made_playoffs"] = row["rank"] <= PLAYOFF_CUTOFF
                             row["reward"] = float(rewards[t])
                             team_seasons.append(row)
+                        r = lg.season_rapm   # set by observe_season inside this step, before retirements
+                        rapm.append(pd.DataFrame({"episode": ep, "season": season_before,
+                                                  "rapm": r[~np.isnan(r)]}))
 
                 if env.agents:
                     still_active.append(i)
             active = still_active
 
-        return team_seasons, decisions, pd.concat(players, ignore_index=True)
+        return team_seasons, decisions, pd.concat(players, ignore_index=True), pd.concat(rapm, ignore_index=True)
 
 
 def run_rollout(checkpoint, out, episodes, envs_per_worker, gpu, parameters=None):
-    """Roll out the policy at `checkpoint` for `episodes` episodes and write the three tables to `out`.
+    """Roll out the policy at `checkpoint` for `episodes` episodes and write the four tables to `out`.
     parameters: a ParameterHolder for the env (None = the env's defaults)."""
     t0 = time.time()
     n_cpus = len(os.sched_getaffinity(0))
@@ -235,12 +242,14 @@ def run_rollout(checkpoint, out, episodes, envs_per_worker, gpu, parameters=None
 
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    team_seasons = pd.DataFrame([r for ts, _, _ in results for r in ts])
-    decisions = pd.DataFrame([r for _, d, _ in results for r in d])
-    players = pd.concat([p for _, _, p in results], ignore_index=True)
+    team_seasons = pd.DataFrame([r for ts, _, _, _ in results for r in ts])
+    decisions = pd.DataFrame([r for _, d, _, _ in results for r in d])
+    players = pd.concat([p for _, _, p, _ in results], ignore_index=True)
+    rapm = pd.concat([r for _, _, _, r in results], ignore_index=True)
     team_seasons.to_parquet(out / "team_seasons.parquet", index=False)
     decisions.to_parquet(out / "decisions.parquet", index=False)
     players.to_parquet(out / "players.parquet", index=False)
+    rapm.to_parquet(out / "rapm.parquet", index=False)
     print(f"Wrote {len(team_seasons)} team-seasons, {len(decisions)} decisions, {len(players)} player rows to {out}")
 
 

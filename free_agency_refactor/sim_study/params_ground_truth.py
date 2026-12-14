@@ -6,6 +6,6 @@ from plotnine import *
 
 rng = np.random.default_rng(123)
 
-KAPPA_WINS = 2.5
+KAPPA_WINS = 6
 PLAYOFF_BONUS = 0.5
-TAX_MULTIPLIER = 0.05
+TAX_MULTIPLIER = 0.7

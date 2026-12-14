@@ -7,6 +7,7 @@ Key plots of the ground-truth policy's behaviour, from the tables written by gat
   effort_distribution_by_season share of picks at each effort level, per season
   effort_by_step                effort per decision within the season (boxplot + mean)
   effort_vs_winpct              mean effort by win% before the pick, per decision within the season
+  talent_tube / rapm_tube       true talent and season RAPM over seasons (eval_scripts/tube_plot.py)
 
 effort_weight is the chosen lineup's position in LINEUP_OPTIONS: 0 = minutes to the worst players, 0.5 = flat,
 1 = minutes to the best (MODEL_BEST_LINEUP). It takes only the 21 values 0, 0.05, ..., 1, so its distribution is
@@ -17,12 +18,15 @@ Usage (from free_agency_refactor/sim_study/):  python analyse_episode_data_gt.py
 import argparse
 import datetime
 import os
+import sys
 from pathlib import Path
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "eval_scripts"))
+from tube_plot import tube
 from plotnine import (aes, facet_wrap, geom_boxplot, geom_col, geom_errorbar, geom_hline, geom_line, geom_point,
                       ggplot, labs, theme_minimal)
 
@@ -31,6 +35,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--data", default=str(here / "generated_data/gt"))
 DATA = Path(ap.parse_args().data)
 REAL = here.parent.parent / "initial_code/data/processed/nba_team_historical_percentiles.csv"
+REAL_RAPM = here.parent.parent / "initial_code/data/processed/own_rapm_entries.csv"
 REAL_SEASONS = ("2006-07", "2017-18")   # estimation window of the talent / exit models (as in plot_league.py)
 OUT = here / "generated_plots" / datetime.date.today().strftime("%y_%m_%d")
 OUT.mkdir(parents=True, exist_ok=True)
@@ -130,6 +135,22 @@ p = (ggplot(b, aes("win_bin", "mean", color="step"))
             x="Win % before pick", y="Mean effort weight", color="Decision in season")
      + theme_minimal())
 save(p, "effort_vs_winpct")
+
+# ---------------------------------------------------------------------------------------------------------------
+# 5. Talent and RAPM tubes (as eval_scripts/plot_league.py: RAPM recentred in the second panel, since real RAPM
+#    has mean exactly 0 each season by the ridge's sum-zero normalisation)
+# ---------------------------------------------------------------------------------------------------------------
+players = pd.read_parquet(DATA / "players.parquet")
+save(tube(players, "rating", "True talent over seasons, all players in the pool (ground-truth policy)",
+          "theta (RAPM scale)"), "talent_tube", width=9, height=5.5)
+if (DATA / "rapm.parquet").exists():   # written by rollout.py since 2026-12-14
+    rapm = pd.read_parquet(DATA / "rapm.parquet")
+    centred = rapm.assign(rapm=rapm["rapm"] - rapm.groupby(["episode", "season"])["rapm"].transform("mean"))
+    both = pd.concat([rapm.assign(panel="raw"), centred.assign(panel="recentred to mean 0 per league-season")])
+    real_rapm = pd.read_csv(REAL_RAPM).query("season >= @REAL_SEASONS[0] and season <= @REAL_SEASONS[1]")
+    save(tube(both, "rapm", "Season RAPM of players who played: simulated vs real (ground-truth policy)",
+              "RAPM (points per 100 poss.)", real=real_rapm.rename(columns={"rapm": "value"})),
+         "rapm_tube", width=13, height=5.5)
 
 # ---------------------------------------------------------------------------------------------------------------
 # Summary printed to the log

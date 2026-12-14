@@ -18,7 +18,7 @@ from .constants import (LeagueConfig,
                         SALARY, OFFERS, POTENTIAL, 
                         IS_ROOKIE, DRAFT_PICK_NUMBER, 
                         BIRD_TEAM, BELIEF, BELIEF_VAR, MODEL_BEST_LINEUP, N_PLAYER_COLS, MU, BELIEF_MU,
-                        BELIEF_MU_VAR, BELIEF_COV)
+                        BELIEF_MU_VAR, BELIEF_COV, RFA_ELIGIBLE, PLAYER_UID)
 
 from .useful_objects.age_distribution import AgeDistribution
 from .useful_objects.pmf_sampling import load_pmf, sample_pmf
@@ -92,8 +92,18 @@ class LeagueState:
     # Exclusive rights to sign a second-round pick during his draft offseason: 1-indexed team id per row of
     # `players` (0 = none). Kept outside `players` so observation shapes are unchanged.
     draft_rights: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    # Pending offer sheets (Bird matching, 2026-12-13): 1-indexed id of the rival team whose winning offer awaits the
+    # Bird holder's match decision, per row of `players` (0 = none). The sheet's terms sit in the player's
+    # CONTRACT_LEN / SALARY while he is still a free agent (contracts.resolve_offers / resolve_matches).
+    sheet_team: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    # Next persistent player id (PLAYER_UID) to hand out; ids are unique within an episode.
+    next_uid: int = 0
     # Last offseason's turnover (player_lifecycle.churn_player_pool): exits, undrafted entrants, forced-out free agents
     turnover_log: dict = field(default_factory=dict)
+    # Simulated RAPM of the season just played, per row of `players` (NaN = did not play), set by
+    # player_lifecycle.observe_season before retirements. Diagnostics only (eval rollout): kept outside `players`,
+    # so agents never observe it and observation shapes are unchanged.
+    season_rapm: np.ndarray = field(default_factory=lambda: np.zeros(0))
 
 
 def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> LeagueState:
@@ -125,7 +135,7 @@ def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> League
     offer_length_idx = -np.ones(config.n_teams, dtype=np.int64)
 
     phase = np.array([1, 0], dtype = np.int32)
-    return LeagueState(
+    state = LeagueState(
         players, teams, team_lineups, team_adj_rating, team_salaries, team_win_pct, team_has_history,
         team_win_pct_history, team_rating_history, team_pct_played,
         offer_player, offer_salary_idx, offer_length_idx, 
@@ -133,7 +143,20 @@ def new_league_state(config: LeagueConfig, possible_agents: list[str]) -> League
         teams_belief={agent: np.zeros(config.players_per_team) for agent in possible_agents},
         team_player_ids={agent: -np.ones(config.players_per_team, dtype=np.int64) for agent in possible_agents},
         draft_rights=np.zeros(len(players), dtype=np.int64),
+        sheet_team=np.zeros(len(players), dtype=np.int64),
     )
+    assign_uids(state, np.arange(len(players)))
+    return state
+
+
+def assign_uids(state: LeagueState, rows) -> None:
+    """Give the new people now in `rows` fresh persistent ids (PLAYER_UID) and clear their RFA flag. Call whenever
+    rows of `players` are filled with new people. Initial-league players are never flagged RFA_ELIGIBLE
+    (HEURISTIC: the endowment does not record which contracts are rookie deals)."""
+    rows = np.asarray(rows, dtype=np.int64)
+    state.players[rows, PLAYER_UID] = state.next_uid + np.arange(len(rows))
+    state.players[rows, RFA_ELIGIBLE] = 0.0
+    state.next_uid += len(rows)
 
 
 def record_season_history(league: LeagueState, agent: str, win_pct: float, team_rating: float) -> None:
@@ -191,7 +214,7 @@ def agent_to_team_id(agent: str, adjustment: bool = True) -> int:
 
 
 def pick_initial_players(config):
-    n_per_team = config.players_per_team // 2
+    n_per_team = config.initial_players_per_team
     n_to_pick = n_per_team * config.n_teams
 
     idx = np.arange(1, config.n_players + 1)

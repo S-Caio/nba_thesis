@@ -9,7 +9,7 @@ No PettingZoo env required.
 """
 import numpy as np
 
-from .constants import LeagueConfig, RATING, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM, BELIEF, RS_PHASE, FREE_AGENCY_PHASE
+from .constants import LeagueConfig, RATING, TEAM, CONTRACT_LEN, SALARY, OFFERS, BIRD_TEAM, BELIEF, RS_PHASE, FREE_AGENCY_PHASE, RFA_ELIGIBLE
 from .state import LeagueState, agent_to_team_id
 from .rosters import roster_size
 
@@ -44,7 +44,38 @@ def decode_flat_action(action_idx: int, config: LeagueConfig) -> tuple[int, int,
     return int(player_idx), int(salary_idx), int(length_idx)
 
 
+def has_pending_sheets(state) -> bool:
+    return bool((state.sheet_team > 0).any())
+
+
+def flat_action(slot: int, salary_idx: int, length_idx: int, config: LeagueConfig) -> int:
+    """Inverse of decode_flat_action."""
+    n_salaries, n_lengths = len(config.salary_ranges), len(config.contract_lengths)
+    return int(slot) * n_salaries * n_lengths + int(salary_idx) * n_lengths + int(length_idx)
+
+
+def make_action_mask_matching(state, config, team, free_agent_mapping):
+    """Matching step (Bird matching, 2026-12-13): the only legal non-pass actions are, for each pending offer sheet
+    on a player whose Bird rights `team` holds, that player at the sheet's exact salary and length (= match).
+    Pass (= decline all of this team's pending sheets) is always legal. Every other team may only pass.
+    A holder can match only if its roster has room after the sheets it holds AS A RIVAL (those players join it
+    if their own holders decline)."""
+    mask = np.zeros(config.n_free_agency_actions + 1, dtype=np.int64)
+    mask[-1] = 1
+    team_id = agent_to_team_id(team)
+    if roster_size(state, team) + int((state.sheet_team == team_id).sum()) >= config.players_per_team:
+        return mask
+    for slot, pid in enumerate(free_agent_mapping):
+        if pid >= 0 and state.sheet_team[pid] > 0 and state.players[pid, BIRD_TEAM] == team_id:
+            s_idx = int(np.flatnonzero(config.salary_ranges == state.players[pid, SALARY])[0])
+            l_idx = int(np.flatnonzero(config.contract_lengths == state.players[pid, CONTRACT_LEN])[0])
+            mask[flat_action(slot, s_idx, l_idx, config)] = 1
+    return mask
+
+
 def make_action_mask_free_agency(state, config, team, free_agent_market, free_agent_mapping):
+    if has_pending_sheets(state):
+        return make_action_mask_matching(state, config, team, free_agent_mapping)
     salary = state.team_salaries[team]
     team_id = agent_to_team_id(team)
 
@@ -66,6 +97,8 @@ def make_action_mask_free_agency(state, config, team, free_agent_market, free_ag
     # The longest contract is reserved for the incumbent (Bird rights)
     length_values = config.contract_lengths[action_map_rs[:, ACTION_CONTRACT_LENGTH]]
     salary_mask = salary_mask & ((length_values < config.bird_only_length) | has_bird)
+    # Minimum-salary contracts are capped at min_salary_max_length seasons (NBA minimum exception: 2 years)
+    salary_mask = salary_mask & (~is_min_contract | (length_values <= config.min_salary_max_length))
 
     # Check to see if signing the player doesn't take the team above the maximum number of players
     num_players = roster_size(state, team)
@@ -228,6 +261,8 @@ def submit_offer(state, config, agent, action, free_agent_mapping) -> bool:
     if config.contract_lengths[contract_len_idx] >= config.bird_only_length and not has_bird:
         return _reject(config, f"{ctx}: {config.bird_only_length}-year contracts need Bird rights")
     is_min_contract = offered_salary == config.salary_ranges[0]
+    if is_min_contract and config.contract_lengths[contract_len_idx] > config.min_salary_max_length:
+        return _reject(config, f"{ctx}: minimum-salary contracts last at most {config.min_salary_max_length} years")
     payroll = state.team_salaries[agent]
     if payroll + offered_salary > config.salary_cap and not (is_min_contract or has_bird):
         return _reject(config, f"{ctx}: breaks cap (payroll={payroll}, offer={offered_salary}, "
@@ -278,11 +313,24 @@ def resolve_offers(state: LeagueState, config: LeagueConfig, rng: np.random.Gene
         if roster_size(state, agent) >= config.players_per_team:
             continue  # defensive: shouldn't happen, checked at submission
 
+        # Restricted free agency (user decisions 2026-12-13): a rival winning a player coming off his FIRST-ROUND
+        # ROOKIE DEAL (RFA_ELIGIBLE), whose Bird rights the drafting team holds, gets an OFFER SHEET. The player
+        # stays a free agent with the sheet's terms in CONTRACT_LEN / SALARY; the holder matches or declines in the
+        # next env step (a separate matching step, resolve_matches). Veterans are unrestricted: their Bird holder
+        # keeps only the cap exemption and the 5th year.
+        holder = state.players[pid, BIRD_TEAM]
+        if state.players[pid, RFA_ELIGIBLE] and holder > 0 and holder != team_idx + 1:
+            state.sheet_team[pid] = team_idx + 1
+            state.players[pid, CONTRACT_LEN] = lengths[i]
+            state.players[pid, SALARY] = salaries[i]
+            continue
+
         # Roster views (state.teams etc.) are refreshed by rosters.rebuild_rosters after this call
         state.team_salaries[agent] += salaries[i]
 
         state.players[pid, TEAM] = team_idx + 1
         state.players[pid, BIRD_TEAM] = 0.0
+        state.players[pid, RFA_ELIGIBLE] = 0.0
         state.players[pid, CONTRACT_LEN] = lengths[i]
         state.players[pid, SALARY] = salaries[i]
 
@@ -292,6 +340,44 @@ def resolve_offers(state: LeagueState, config: LeagueConfig, rng: np.random.Gene
     state.offer_length_idx[:] = -1
 
     state.players[:, OFFERS] = 0.0 
+
+
+def _sign(state, pid: int, team_id: int) -> None:
+    """Sign free agent `pid` to team `team_id` (1-indexed) at the terms already in his CONTRACT_LEN / SALARY."""
+    state.players[pid, TEAM] = team_id
+    state.players[pid, BIRD_TEAM] = 0.0
+    state.team_salaries[f"team_{team_id - 1}"] += state.players[pid, SALARY]
+    state.sheet_team[pid] = 0
+    state.players[pid, RFA_ELIGIBLE] = 0.0
+
+
+def resolve_matches(state: LeagueState, config: LeagueConfig, actions: dict, free_agent_mapping) -> None:
+    """Matching step (Bird matching, 2026-12-13). Each Bird holder with pending offer sheets either matches ONE of
+    them (signs the player at the sheet's terms; Bird rights allow going over the cap) or passes, which declines
+    all of its remaining sheets: those players sign with the rivals at the sheet's terms. A holder that matched
+    and still has sheets decides on them in a further matching step. Sheets the holder cannot act on (player
+    outside the visible market) are declined. Actions not legal in the matching mask count as a pass."""
+    for agent, action in actions.items():
+        team_id = agent_to_team_id(agent)
+        mine = np.flatnonzero((state.sheet_team > 0) & (state.players[:, BIRD_TEAM] == team_id))
+        if len(mine) == 0:
+            continue
+        legal = make_action_mask_matching(state, config, agent, free_agent_mapping)
+        if action is not None and action < config.n_free_agency_actions and legal[action]:
+            slot, _, _ = decode_flat_action(action, config)
+            _sign(state, int(free_agent_mapping[slot]), team_id)                       # match
+            visible = set(free_agent_mapping[free_agent_mapping >= 0].tolist())
+            for pid in mine:                                                            # unseen sheets: declined
+                if state.sheet_team[pid] > 0 and pid not in visible:
+                    _sign(state, int(pid), int(state.sheet_team[pid]))
+        else:
+            for pid in mine:                                                            # pass: decline all
+                _sign(state, int(pid), int(state.sheet_team[pid]))
+    # Holders that did not act in this step (not among `actions`) decline
+    for pid in np.flatnonzero(state.sheet_team > 0):
+        holder = int(state.players[pid, BIRD_TEAM])
+        if f"team_{holder - 1}" not in actions:
+            _sign(state, int(pid), int(state.sheet_team[pid]))
 
 
 def contract_update(state: LeagueState) -> None:
@@ -313,6 +399,7 @@ def update_bird_at_the_end_of_free_agency(state: LeagueState) -> None:
     """
     unsigned_mask = state.players[:, CONTRACT_LEN] == 0
     state.players[unsigned_mask, BIRD_TEAM] = 0.0
+    state.players[unsigned_mask, RFA_ELIGIBLE] = 0.0   # an unsigned restricted free agent becomes unrestricted
     state.draft_rights[:] = 0
 
 

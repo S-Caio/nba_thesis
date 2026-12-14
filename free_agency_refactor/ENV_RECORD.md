@@ -803,3 +803,189 @@ STATE_SPACE_RECORD §14–17.
   are outdated.
 - OOS and calibration checks for model C were not run (SSR §15).
 - **No training run on the new environment yet.** Old checkpoints no longer load: the observation changed.
+
+### 11.5 Initial endowment: 10 players per team in expectation (2026-12-11, user request)
+- `LeagueConfig.initial_players_per_team = 10`, used by `state.pick_initial_players`; it was `players_per_team // 2` = 7.
+  - 300 players are drawn, still skewed toward low row indices (alpha = 0.3), and spread over teams multinomially.
+  - The draw is rerolled if a team would exceed 15.
+- The free-agent market size is now its own field, `free_agent_market_size = 240`, kept at its old value, so the
+  action space (9,600 free-agency actions) and the network are unchanged. Before, it was tied to the endowment.
+- Check, 200 resets: mean 10.00 per team (exact: the total is fixed at 300), SD 2.73, min 1, max 15. Smoke test passed.
+- As before, the multinomial can leave a team with very few players at the start (min 1 in 200 resets). A
+  deterministic 10 per team would remove that spread; not done.
+
+### 11.6 Draft crash fixed with a 30-player unsigned pool (2026-12-11, user decision)
+- **Crash** (job 22455349, first greedy evaluation episode): `churn_player_pool` asserts "not enough free agents to make
+  room for the draft".
+  - With every player signed, a season with fewer than 60 exits and few expiring contracts leaves too few free agents
+    to force out.
+  - Reproduced with the old 7-player start plus always-longest contracts: 25 of 120 episodes crashed, mostly at the
+    end of season 0. With uniform actions, or with the 10-player start: 0 of 120.
+  - Stress test: `~/scratch_talent_diag/stress_env.py <uniform|long|short> <n_eps> <seed> [initial players]`.
+- **Fix**: `LeagueConfig.unsigned_headroom = 30`, so `n_players` = 450 + 30 = 480. Free agency still ends only when
+  every roster holds 15, so at least 30 players are unsigned at every season end. The draft fails only if exits < 30,
+  about 5 SD below the mean, and the assertion stays as a guard.
+- **HEURISTIC** (user decision): `utils.exit_risk` scores unsigned players with `collapse_years = 1`. The exit model
+  was fit only on players who played, so this is an extrapolation.
+- Checks:
+  - smoke test: 480 players, 450 signed, 30 unsigned;
+  - longest contracts with the 7- and 10-player starts: 0 crashes in 60 episodes;
+  - 10-season best-lineup comparison (`ss_head30_out`) against 450 players without headroom:
+
+| | 480 (headroom) | 450 (before) | data |
+|---|---|---|---|
+| Belief of players who played, q10/q50/q90, SD | −2.17 / −0.33 / 2.57, 1.87 | −2.20 / −0.37 / 2.54, 1.88 | |
+| Mean belief, players who played | −0.05 → 0.00 | −0.09 → 0.00 | 0.04, then −0.07 to −0.19 |
+| Exits a season (of which unsigned) | 80–88 (about 12) | 66–74 | 53–84 |
+| Undrafted entrants a season | 20–28 | 7–14 | about 23 |
+| Mean age, players who played | 27.1 → 26.2 | 27.0 → 26.1 | 26.9–27.2 |
+
+  - The distribution of players who played is unchanged.
+  - Exits among players who played stay at about 70; the unsigned pool adds about 12 exits.
+  - Undrafted entry now matches the data. The young-league drift remains.
+- **Startup "CRITICAL ERROR, action 96xx"**: one per job, before iteration 0. Most likely RLlib's environment check
+  stepping with `action_space.sample()`, which ignores the mask. The stress tests found no mask mismatch and no
+  illegal action in 600+ episodes. Harmless; `disable_env_checking=True` would silence it (not done).
+- **Episode length** cannot diverge: every free-agency round signs at least one player. A team below 15 cannot pass
+  while a minimum contract is legal, and the highest bid always wins. The worst case (all teams bidding on one player)
+  is about one round per open spot. In the earlier run (22383147), length rose from 100 to about 150 and levelled off.
+- **Training restarted**:
+  - 22455395 cancelled;
+  - 22456596 failed at once because the conda env was not on PATH (submitted from a shell without it);
+  - 22456608 is running, submitted with `sbatch --export=ALL,PATH=<rl_thesis>/bin:$PATH run_training.sh`. Its first
+    greedy evaluation passed, and episodes are about 143 steps.
+
+## 12. Talent model back to B (σ_μ² = 0); exit model refitted (2026-12-13)
+Details and numbers: STATE_SPACE_RECORD §18.
+- **What changed:** `samplers/talent_model/state_space_params.json` is now model B (split entry priors, smu2 = 0). No env
+  code changed: with smu2 = 0, MU is 0 for every player, and the (θ, μ) belief reduces to the scalar filter.
+- **Refitted on B:** the exit model (θ_c specification) and both contract forests. The C versions are kept in
+  `*backup_model_c*`.
+- **Draft board:** `draft_value` still runs `mean_step(θ, μ, age)`. With μ = 0 it is the expected θ path under B:
+  reversion toward the common mean, with no permanent level.
+- **Smoke test** (parallel env, random actions, 5 seasons; script in `~/claude_scratch/exit_B/smoke.py`):
+  - 450 players played each season;
+  - mean exit risk among players who played: 0.16–0.18 (data 0.157);
+  - about 85 expected exits a season (real count about 85);
+  - max |MU| = 0.
+- **Known broken:** the legacy AEC `free_agency/env.py` (and `run_test_season.py`): `make_action_mask` signature
+  mismatch. `models/sim_cohort_tube.py` still uses the pre-μ talent-model API and the uncentred exit θ.
+- **Pending (user):** whether the exit model uses the league-rank predictor (`theta_pct`). It adds nothing out of
+  sample (STATE_SPACE_RECORD §18).
+- **Update (same day): the exit model now uses this season's possessions** (user decision; the exit model only).
+  `exit_risk` passes SEASON_POSS, and `ExitFeatureBuilder` adds poss = possessions / 1000. Lineup choices now move
+  exit risk: benching a player raises it.
+  - Smoke test (random actions):
+    - mean risk among players who played 0.115–0.130 (data 0.157);
+    - 71–79 expected exits a season (was about 85);
+    - the 30-player unsigned pool (0 possessions) is now scored at about 0.69.
+  - The lower played-player risk comes from the env having no very short seasons (lowest slot 349 possessions; data
+    p5 79).
+- **Exits by talent rank** (10 episodes × 10 seasons, random actions; `~/claude_scratch/exit_B/rank_exits.py`; real
+  data from model B's θ_filt, 2006-07 to 2016-17):
+
+  | Rank | Sim exit rate (true θ) | Real exit rate |
+  |---|---|---|
+  | 1–30 | 0.036 | 0.003 (1 of 330: Yao Ming, injury) |
+  | 31–60 | 0.047 | 0.018 |
+  | 61–150 | 0.078 | 0.071 |
+  | 151–300 | 0.124 | 0.193 |
+  | 301–450 | 0.235 | 0.211 |
+
+  The sim's top-30 exit rate is about 12 times the real one. By possessions:
+  - Top-30 players with 3,000+ possessions exit at 0.005, close to the data.
+  - 64 of 107 top-30 exits are players unsigned all season (0 possessions, exit rate 0.67).
+  - Random actions leave stars unsigned far more often than a trained policy should, so 0.036 is an upper bound.
+- **Decision (user, 2026-12-13): option 3. Unsigned players are scored with possessions = 0, with no special rule.**
+  Modelling assumption: a player no team signs for a whole season has very likely left the league. Alternatives
+  considered and not adopted:
+  1. score unsigned players at their previous season's possessions;
+  2. give the unsigned pool its own exit rule.
+
+  To revisit if trained policies leave stars unsigned: compare the top-30 exit rate in an eval rollout with the
+  real 0.003.
+
+## 13. Contract lengths and re-signing (2026-12-13)
+**Diagnosis** (eval rollout, 300 episodes, trained policy; real data 2012–18, team codes from `all_rapm_entries.csv`):
+
+| | Sim | Real |
+|---|---|---|
+| New free-agent contracts at 4–5 years | 87% | 16% |
+| Mean length: minimum deals / max deals | 4.1 / 4.0 | 2.1 / 3.9–4.5 |
+| Expiring top-30 player re-signs | 1% | 64% |
+| Expiring rank 301+ player re-signs | 15% | 28% |
+
+**Causes:**
+- offers are ranked by salary × length, so the maximum length is the cheapest way to win a player;
+- length has no cost: an exit or cut removes the salary (no dead money);
+- the Bird holder bids in the same simultaneous round as everyone else, and the policy ignores the rights;
+- rookie deals lead straight into unrestricted free agency.
+
+**Decisions (user):**
+- **Keep the salary × length ranking.**
+- **Minimum-salary contracts last at most 2 years** (NBA minimum exception). `LeagueConfig.min_salary_max_length = 2`,
+  enforced in the mask and in `submit_offer`. Masked random check, 3 seasons: 224 minimum deals, all 1–2 years.
+  Other contracts are unchanged (up to 5 with Bird rights).
+- **Bird holders may match (design B: a separate matching step).**
+  - *Offer sheet.* In `resolve_offers`, when a rival's winning offer is for a player whose Bird rights another team
+    holds, the player is not signed. He stays a free agent, `state.sheet_team[pid]` = the rival, and the sheet's
+    terms sit in his CONTRACT_LEN / SALARY. Those columns are 0 for every other free agent, so the market rows show
+    the sheet to everyone, and the holder also sees its "I hold rights" flag. The observation shape is unchanged.
+  - *Matching step.* While any sheet is pending, the next env step is a matching step (`resolve_matches`). The
+    phase stays free agency. The mask (`make_action_mask_matching`) lets a holder pick only "that player at the
+    sheet's exact salary and length" (= match, signs him to the holder; Bird rights allow going over the cap) or
+    pass (= decline all its remaining sheets; those players sign with the rivals at the sheet's terms). Every other
+    team may only pass.
+  - *More than one sheet.* A match settles one sheet. Further matching steps follow until no sheets remain, so the
+    holder never loses a signing round. Free agency cannot end while sheets are pending.
+  - *Roster room.* A holder may match only if its roster has room after counting the sheets it holds as a rival.
+    Without this rule, a team that was both holder and rival overflowed its roster in the first test.
+  - *Edge rule.* Sheets on players outside the visible market slots are declined.
+  - *Test* (masked random actions, 4 seasons, invariants checked every step: rosters ≤ 15, payroll = sum of
+    salaries, no pending sheet or free agent with leftover terms once free agency ends): passes.
+    - 261 sheets: 96 matched, 165 declined, in 43 matching steps;
+    - 121 Bird players re-signed by the holder outbidding everyone.
+  - The policy must be retrained: the market rules and the meaning of the CONTRACT_LEN / SALARY channels for free
+    agents changed.
+- **Minimum deals over 2 years at reset.** The initial endowment still has some salary-1 contracts of 3 or more years
+  (39 at reset), drawn from the real-data samplers. Its salary-1 bucket is "up to ~3% of the cap", not strictly the
+  minimum, so these were left as they are.
+- **Matching restricted to first-round rookie deals (user decision, 2026-12-14).** The first version let any Bird
+  holder match any player, which merged two NBA rights:
+  - restricted free agency (matching), which applies only to players finishing a first-round rookie-scale deal or
+    with ≤3 seasons of experience;
+  - Bird rights (going over the cap to re-sign), which do not include matching.
+
+  Now `state.rfa_eligible` is set when a first-round pick gets his rookie contract (`assign_rookie_draft`). It is
+  cleared when he signs any contract, is cut, ends a free agency unsigned, or his row is reused for a new player.
+  Offer sheets are created only for flagged players. Veterans are unrestricted: their Bird holder keeps only the
+  cap exemption and the 5-year contract.
+  - HEURISTIC: players in the initial league start unflagged, because the endowment does not record which
+    contracts are rookie deals. The first offer sheets therefore appear from season 4, when the first in-env draft
+    class's deals expire.
+  - Not modelled: restricted free agency for other players with ≤3 seasons of experience (the env has no
+    experience counter), and the 3-season tenure requirement for Bird rights.
+  - Test (masked random actions, 7 seasons, same invariants as above): passes. 37 offer sheets, all on flagged
+    players (10 matched, 27 declined). 120 players flagged at a time (30 first-round picks × 4 rookie years).
+  - The checkpoint from job 22526712 (`saves_26_12_14_bird_match_min2`) was trained with matching on every Bird
+    player. It does not reflect the final rule; retrain.
+- **Restricted-free-agent flag observed; persistent player id added (user decision, 2026-12-14).**
+  - Two new player columns in `constants.py`:
+    - `RFA_ELIGIBLE` = 16: observed by the agents, network channel with scaling (0, 1). It replaces the
+      `state.rfa_eligible` array, so there is a single source of truth.
+    - `PLAYER_UID` = 17: NOT observed, excluded from `OBS_PLAYER_COLS`.
+  - Player rows now have 11 observed columns (was 10). Old checkpoints no longer load.
+  - Ids: `state.assign_uids` gives fresh ids from the counter `state.next_uid` whenever rows are filled with new
+    people (`new_league_state`, `churn_player_pool`). Ids are unique within an episode and never reused, although
+    rows are.
+  - `eval_scripts/rollout.py` logs `uid` and `rfa`. `plot_contracts.py` links a person's seasons by `uid` when the
+    column exists, and falls back to the old row/age/draft-pick heuristic for older rollouts. This fixes the
+    undrafted mislinks of code-review finding #5 for new rollouts.
+  - Why the policy gets no id: under model B the belief mean and variance plus age are a sufficient statistic for
+    future talent, so a label adds nothing a player's observed row does not already carry.
+  - Test (masked random actions, 7 seasons, seed 2): passes.
+    - Matching invariants as above: 29 offer sheets, all on flagged players.
+    - Ids unique among current players and never reused: 902 handed out.
+    - The flag is set only on first-round picks and appears in the observations (815 flagged rows seen).
+    - Observation widths match the declared spaces.
+    - Forward pass of `FreeAgencyMaskedModel` on 45 real observations: finite on all legal actions.

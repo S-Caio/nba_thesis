@@ -9,11 +9,10 @@ wherever you already keep them (e.g. `from .player_curves import
 evolve_func, retirement_risk`).
 """
 import numpy as np
-from scipy import stats
 
 from .constants import (LeagueConfig, RATING, TEAM, AGE, DRAFT_PICK_NUMBER, IS_ROOKIE, CONTRACT_LEN, SALARY,
-                        BELIEF, BELIEF_VAR, SEASON_POSS, POSS_PER_TEAM_GAME, MU, BELIEF_COLS, BIRD_TEAM)
-from .state import LeagueState, _generate_players, RATING_LOC, RATING_SHAPE, POTENTIAL_SHAPE
+                        BELIEF, BELIEF_VAR, SEASON_POSS, POSS_PER_TEAM_GAME, MU, BELIEF_COLS, BIRD_TEAM, RFA_ELIGIBLE)
+from .state import LeagueState, _generate_players, assign_uids, RATING_LOC, RATING_SHAPE, POTENTIAL_SHAPE
 from .rosters import get_team_counts
 from .parameters import ParameterHolder
 from .season_runner import effective_lineup
@@ -30,9 +29,11 @@ def observe_season(state: LeagueState) -> None:
     so this runs before pick_retirees; player_update (aging etc.) runs after it."""
     p = state.players
     played = p[:, SEASON_POSS] > 0
-    belief, _ = talent_model.measure_and_update(p[played, RATING], *p[played][:, BELIEF_COLS].T,
-                                                p[played, SEASON_POSS], np.random)
+    belief, rapm = talent_model.measure_and_update(p[played, RATING], *p[played][:, BELIEF_COLS].T,
+                                                   p[played, SEASON_POSS], np.random)
     p[np.ix_(played, BELIEF_COLS)] = np.column_stack(belief)
+    state.season_rapm = np.full(len(p), np.nan)   # diagnostics only, never observed (see LeagueState)
+    state.season_rapm[played] = rapm
 
 
 def player_update(state: LeagueState) -> None:
@@ -77,16 +78,24 @@ def new_entrants(n_new_players: int,
     )
     return entrants[np.argsort(-entrants[:, RATING])]
 
-def scouting_score(mus: np.ndarray, ages: np.ndarray) -> np.ndarray:
-    """Draft board: rank of the permanent level mu (higher is better) plus rank of youth (younger is better); the
-    draft takes the highest score first. Ties (integer ages) get average ranks.
-    HEURISTIC (user decision, 2026-12-11: "keep it simple, go with the ranks for now"): equal weights on talent and
-    youth are not estimated, and mu is known exactly (no scouting noise). In the data, draft position is driven
-    strongly by age (Spearman +0.54, younger earlier) and only weakly by talent (Spearman with filtered mu -0.04,
-    with peak theta -0.31), so an exact-mu draft is likely more informative than the real one.
-    Replaced draft_value (discounted expected path of TRUE theta = perfect scouting incl. the rookie's transitory
-    form). Future calibration: ENV_RECORD section 10.8."""
-    return stats.rankdata(mus) + stats.rankdata(-np.asarray(ages, dtype=float))
+def draft_value(thetas: np.ndarray, mus: np.ndarray, ages: np.ndarray, horizon: int) -> np.ndarray:
+    """Draft board: expected sum of TRUE talent over the rookie's first `horizon` seasons (this one included), given
+    his true theta, permanent level mu and age. The talent model is linear-Gaussian, so the expected path is
+    talent_model.mean_step applied without the shock. The draft takes the highest value first.
+    HEURISTIC (user decision, 2026-12-12): perfect information, i.e. no scouting noise, and the scout sees the
+    rookie's transitory form (theta - mu) too. In the data, draft position is driven strongly by age (Spearman
+    +0.54, younger earlier) and only weakly by talent, so this draft is far more informative than the real one.
+    Exits are ignored (first-round picks stay ~3.9 of their first 4 seasons in the eval rollout).
+    Replaced rank(mu) + rank(youth) (2026-12-11), which ranked worst of the rules tested offline on every target
+    (sum / peak of realised theta over 4 and 10 seasons): it ignored the rookie's current theta, and adding ranks
+    gave the narrow age spread (SD 1.6 years) the same weight as talent."""
+    theta = np.asarray(thetas, dtype=float)
+    ages = np.asarray(ages, dtype=float)
+    total = theta.copy()
+    for k in range(1, horizon):
+        theta = talent_model.mean_step(theta, mus, ages + k)
+        total += theta
+    return total
 
 def pick_retirees(state: LeagueState) -> np.ndarray:
     """Rows of the players who exit: each player independently with probability = his exit risk (2026-12-11; the
@@ -117,6 +126,7 @@ def churn_player_pool(state: LeagueState, config: LeagueConfig, retire_idx: np.n
     state.players[draft_rows] = new_entrants(n_draft, type="rookie")
     state.players[undrafted_rows] = _generate_players(len(undrafted_rows), type="undrafted")
     state.draft_rights[rows] = 0   # the rows now hold new people
+    assign_uids(state, rows)        # new people: fresh ids, no RFA flag
     state.turnover_log = {"exits": len(retire_idx), "undrafted": len(undrafted_rows),
                           "forced_out": max(0, n_draft - len(retire_idx))}
     return draft_rows
@@ -160,6 +170,7 @@ def cut_player(state: LeagueState, player_idx: int) -> None:
     state.players[player_idx, TEAM] = 0.0  # FREE_AGENT_MARKER
     state.players[player_idx, SALARY] = 0.0
     state.players[player_idx, CONTRACT_LEN] = 0.0
+    state.players[player_idx, RFA_ELIGIBLE] = 0.0     # a cut player is no longer on his rookie deal
 
 def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
                          full_draft_order: list[str], rookie_idx: np.ndarray) -> None:
@@ -183,8 +194,9 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
     # rookie_ratings = state.players[rookie_idx, RATING]
     # # sorted_rookie_idx = rookie_idx[np.argsort(-rookie_ratings)]
 
-    # Scouting signal: rank of mu + rank of youth (scouting_score)
-    rookie_value = scouting_score(state.players[rookie_idx, MU], state.players[rookie_idx, AGE])
+    # Draft board: expected sum of true talent over the first config.draft_horizon seasons (draft_value)
+    rookie_value = draft_value(state.players[rookie_idx, RATING], state.players[rookie_idx, MU],
+                               state.players[rookie_idx, AGE], config.draft_horizon)
     sorted_rookie_idx = rookie_idx[np.argsort(-rookie_value, kind="stable")]
 
     n_rookies = len(sorted_rookie_idx)
@@ -230,6 +242,7 @@ def assign_rookie_draft(state: LeagueState, config: LeagueConfig,
             agent_numeric_idx = int(agent.split("_")[1])
             state.players[player_idx, TEAM] = agent_numeric_idx + 1
             state.players[player_idx, CONTRACT_LEN] = config.rookie_contract_len
+            state.players[player_idx, RFA_ELIGIBLE] = 1.0   # first-round rookie deal: restricted free agent when it expires
             state.players[player_idx, SALARY] = config.rookie_salary
             state.players[player_idx, DRAFT_PICK_NUMBER] = pick_num + 1  # 1-indexed overall pick
 

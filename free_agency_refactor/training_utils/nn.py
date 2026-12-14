@@ -9,7 +9,8 @@ from ray.rllib.utils.annotations import override
 from ray.rllib.utils.torch_utils import FLOAT_MIN
 
 from free_agency.constants import (LeagueConfig, NUM_LINEUP_OPTIONS, OBS_PLAYER_COLS, TEAM, RATING, AGE,
-                                   DRAFT_PICK_NUMBER, IS_ROOKIE, BIRD_TEAM, BELIEF_VAR, CONTRACT_LEN, SALARY)
+                                   DRAFT_PICK_NUMBER, IS_ROOKIE, BIRD_TEAM, BELIEF_VAR, CONTRACT_LEN, SALARY,
+                                   RFA_ELIGIBLE)
 
 # --- Input scaling ----------------------------------------------------------------------------------------
 # The env gives observations in real units; every input is scaled here, in one place, as (x - centre) / scale.
@@ -30,6 +31,7 @@ PLAYER_SCALING = {
     BELIEF_VAR: (3.0, 1.0),          # mean ~3.2, sd ~0.9
     CONTRACT_LEN: (0.0, 5.0),        # seasons left incl. this one, 1-5 (0 for free agents)
     SALARY: (0.0, 20.0),             # $M, 1-35 (0 for free agents)
+    RFA_ELIGIBLE: (0.0, 1.0),        # 1 = coming off a first-round rookie deal: his drafting team may match offers
 }
 
 # Team context (observation key -> (centre, scale)); keys not listed are already unit-sized and pass as they are.

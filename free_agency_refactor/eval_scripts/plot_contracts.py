@@ -8,7 +8,9 @@ Contract and signing diagnostics of a policy rollout (players.parquet, written b
   4. Contract lengths of new free-agent contracts by age, simulated vs real.
 
 Players are snapshotted at the first regular-season pick of each season. Rows of players who left the league are
-reused by draftees, so two consecutive rows are the same person only if age went up by exactly 1.
+reused by new players, so two consecutive rows are the same person only if age went up by exactly 1 and the draft
+pick is unchanged (HEURISTIC, no person id is recorded; age alone wrongly links ~4% of draftees to the previous
+occupant of the row).
 contract_len is the number of seasons left including the current one, so contract_len == 1 at the snapshot of
 season s means the contract expires after season s (contracts.contract_update), and the team holds Bird rights.
 
@@ -49,14 +51,23 @@ def mean_ci(frame, by, col):
     return g
 
 
-p = pd.read_parquet(DATA / "players.parquet").sort_values(["episode", "player", "season"])
-p["belief_tier"] = pd.cut(p.groupby(["episode", "season"])["belief"].rank(ascending=False), *TIERS)
-g = p.groupby(["episode", "player"])
-for c in ["team", "age", "contract_len"]:
+p = pd.read_parquet(DATA / "players.parquet")
+# Link a person's seasons by the persistent id (rollouts from 2026-12-14 on). Older rollouts have no "uid": rows of
+# `players` are reused for new people, so seasons are linked by row with the HEURISTIC "same row, age + 1 and same
+# draft pick", which can mislink two undrafted players (draft pick 61) on the same row.
+KEY = "uid" if "uid" in p.columns else "player"
+p = p.sort_values(["episode", KEY, "season"])
+p["belief_tier"] = pd.cut(p.groupby(["episode", "season"])["belief"].rank(ascending=False), TIERS[0], labels=TIERS[1])
+g = p.groupby(["episode", KEY])
+for c in ["team", "age", "contract_len", "draft_pick", "season"]:
     p[f"prev_{c}"] = g[c].shift(1)
     p[f"next_{c}"] = g[c].shift(-1)
-p["same_as_prev"] = p["prev_age"].eq(p["age"] - 1)
-p["same_as_next"] = p["next_age"].eq(p["age"] + 1)
+if KEY == "uid":
+    p["same_as_prev"] = p["prev_season"].eq(p["season"] - 1)
+    p["same_as_next"] = p["next_season"].eq(p["season"] + 1)
+else:
+    p["same_as_prev"] = p["prev_age"].eq(p["age"] - 1) & p["prev_draft_pick"].eq(p["draft_pick"])
+    p["same_as_next"] = p["next_age"].eq(p["age"] + 1) & p["next_draft_pick"].eq(p["draft_pick"])
 
 # ===============================================================================================================
 # 1. What happens when a contract expires?
