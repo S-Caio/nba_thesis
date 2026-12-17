@@ -989,3 +989,97 @@ Details and numbers: STATE_SPACE_RECORD §18.
     - The flag is set only on first-round picks and appears in the observations (815 flagged rows seen).
     - Observation widths match the declared spaces.
     - Forward pass of `FreeAgencyMaskedModel` on 45 real observations: finite on all legal actions.
+
+## 14. Incumbent wins ties; policy conditioned on structural parameters (2026-12-15)
+**Incumbent tiebreak (user decision).** In `resolve_offers` the offers are still ranked by salary × length. Among
+offers of equal value the team holding the player's Bird rights now wins, even with different terms (e.g. (10, 2)
+beats (5, 4)). Other ties are still random. For a restricted free agent, a tie won by the holder signs him directly, with no offer sheet.
+- Tests: `free_agency/tests/test_contracts.py`, `test_incumbent_*` (40 cases pass).
+- Caveat: the rule matters only when the holder bids. The trained policy rarely bid on its own Bird players
+  (bird-rule diagnosis).
+- Note: the older tests in `test_contracts.py` and `test_free_agency_mask.py` use outdated signatures
+  (`LeagueState(...)`, `make_action_mask` with 4 arguments) and do not run. Not fixed.
+
+**Structural parameters observed.**
+- `FreeAgencyEnv(observe_params=True)` adds `"structural_params"` = [kappa_wins, playoff_bonus,
+  tax_multiplier] (real units). Off by default, so old training scripts and checkpoints are unchanged.
+- Use with `persist_params=False`: a new draw from `draw_new_parameters` at every reset, constant within an episode.
+- Fix: `reset` drew the parameters *after* building the first observations. It now draws them before.
+- Network: `training_utils/nn.py`, `FreeAgencyParamModel` (subclass of `FreeAgencyMaskedModel`).
+  - The three scaled parameters are concatenated to the trunk input, so they reach the scorer, the pass/lineup
+    head and the value head through t.
+  - Why the trunk and not a separate encoder: it is three numbers, and the trunk's first layer is already a learned
+    map. If the policy ignores them, a small encoder is the next thing to try.
+- **Tax prior narrowed (user decision, 2026-12-15):** tax_multiplier ~ lognormal(median 1, σ = 0.5), 95% in
+  [0.38, 2.7]; P(< 0.35) ≈ 1.8%, P(> 2) ≈ 8.3%. Was σ = 1 ([0.14, 7]). Symmetric in ratios: ×2 and ÷2 equally likely.
+  Considered and not adopted: uniform(0.01, 2) (too much mass near 0); log-uniform (bounds either miss 0.35 or are
+  too wide); median 0.75, σ = 0.4 (fits "0.35 covered, 2 rare" better but drops the 50/50 split around 1).
+- **κ prior changed (user decision, 2026-12-15):** kappa_wins is log-uniform on [0.25, 12] (was lognormal(0, 1)).
+  P(κ < 1) = 36%. Above κ ≈ 6 the win term is tiny next to the playoff bonus (at κ = 12 a .740 team earns 0.03 from
+  wins), so κ in [6, 12] is likely hard to tell apart and may trade off with the playoff bonus at estimation.
+- **FLAG (scaling tied to the priors):** (log(kappa_wins) − 0.549) / 1.117 (log-uniform on [0.25, 12]); log(tax_multiplier) / 0.5;
+  (playoff_bonus − 1.5) / 0.87, since it is Uniform(0, 3). If the priors in `parameters.py` change, change
+  `scale_structural_params` too.
+- Training: `train_param.py` / `run_training_param.sh`.
+  - Checkpoints: `rllib_checkpoints/saves_param`. Eval CSV: `free_agency_env_win_pct_param.csv`.
+  - The periodic evaluation runs at the fixed default `ParameterHolder()`, still observed, so iterations stay
+    comparable.
+  - `evaluate_and_log_policy` has a new `env_kwargs` argument.
+- Check (masked random actions, 3 episodes × 2 seasons; `~/claude_scratch/param_obs/check.py`):
+  - the parameters are constant in every observation within an episode and redrawn across resets;
+  - observation shapes match the spaces;
+  - forward pass finite on legal actions;
+  - the value output changes when only the parameters change.
+- Open point to watch: the reward scale changes more than 10× across draws (playoff bonus 0–3, tax 0.14–7).
+  Watch `vf_loss` and explained variance. If they are poor, narrow the priors.
+
+## 15. Box-Cox reward and new priors (2026-12-17, user decisions)
+**Reward:** win term = ((2w)^κ − 1) / (2κ) (`utils.reward_func`), plus the playoff bonus, minus tax_multiplier × the
+NBA luxury tax ($100M). Was w^κ.
+- The win term is 0 with slope 1 at w = .500 for every κ. That fixes the reward's scale: one unit = one unit of
+  win pct at the .500 margin, and one win = 1/82. So the scale stays identified with three free parameters.
+- κ sets only curvature: the marginal ratio is (w₂/w₁)^(κ−1). κ = 1 gives w − 0.5, κ → 0 gives log(2w)/2 (handled
+  with expm1). κ < 0 is a concave owner who wants to avoid being bad; it no longer means rewarding losses.
+- Why: under w^κ the win term vanished at high κ (a .740 team earned 0.03 at κ = 12), and the units of the bonus
+  and tax varied with κ.
+- Reading: a bonus b is worth 82·b wins to a .500 team. At multiplier 1, $10M of tax ≈ 8 wins at .500.
+- Win term at .26 / .74: κ = −2: −0.67 / 0.14; κ = 1: −0.24 / 0.24; κ = 2.5: −0.16 / 0.33; κ = 4: −0.12 / 0.47.
+
+**GUARD:** win pct is floored at 1/82 in `reward_func`. This does not fully protect very negative κ: at κ = −4 a
+1-win season gives about −350,000. P(κ < −4) ≈ 0.04%, and needs a near-winless season too. Untruncated by user
+decision; revisit if episode returns show outliers.
+
+**Priors** (`draw_new_parameters`):
+- κ ~ N(1, sd 1.5), untruncated: 95% in [−1.9, 3.9], P(κ < −2) = 2.3%.
+- playoff_bonus ~ Beta(1, 2): mean 0.33 (27 wins), 95% in [0.01, 0.84].
+- tax_multiplier ~ lognormal(0, 0.5).
+
+**Defaults** (`ParameterHolder()`, the prior centres): κ = 1, bonus 0.33, tax 1. Used by fixed-parameter runs and
+by the periodic evaluation in `train_param.py`. Eval scripts that cite the old defaults (κ 4, bonus 0.2, tax 0.4),
+such as `eval_head_to_head.py`, now run at the new ones.
+
+**Network scaling** (`scale_structural_params`): (κ − 1)/1.5; (b − 1/3)/0.236; log(tax)/0.5. Each is mean 0, sd 1
+under its prior (checked on 50,000 draws).
+
+**Sim-study ground truth** (`sim_study/params_ground_truth.py`): κ = 2.5, bonus 0.15 (12 wins), tax 0.4. Was 6 / 0.5 / 0.7.
+
+**Runs** (2026-12-17):
+- 22652996: `train_param.py`. The earlier 20 h param run was on the old reward; its checkpoint was copied to
+  `saves_param_26_12_17_power_reward`.
+- 22652997: `sim_study/train_ground_truth.py`. The old ground-truth checkpoint was copied to
+  `ground_truth_checkpoints/saves_26_12_15_power_reward`.
+- `rllib_checkpoints/saves` (normal run 22597920, old reward, finished at its 20 h limit) is now stale.
+
+## 16. Draft lottery: the old system now draws 3 picks (2026-12-17, user decision)
+- `season_sim.draft_lottery` drew 4 lottery picks for both systems. With the "old" weights (250, 199, …, 5) that
+  made a mix of the two: the worst team fell to 5th 22% of the time, which the 1994–2018 rules did not allow.
+- Now "old" draws 3 picks and "curr" draws 4. Worst team's odds for picks 1–4 under "old" (200,000 draws):
+  25.1 / 21.5 / 17.7 / 35.8%, against the published 25.0 / 21.5 / 17.8 / 35.7. "curr" matches the 2019 table.
+- Renormalising after each draw is correct for both: it is the NBA's rule of redrawing combinations that belong to
+  a team already drawn.
+- **"old" stays the env default**, which matches the 2006–2018 data period.
+- Not modelled: the NBA splits lottery combinations between teams tied in the standings. Here ties are broken at
+  random before the lottery.
+- Every run before this used the mixed lottery. Restarted runs on the fix: 22653179 (`train_param.py`) and
+  22653180 (ground truth), which replace 22652996 and 22652997. Those were cancelled after about 20 iterations
+  and their checkpoints overwritten.

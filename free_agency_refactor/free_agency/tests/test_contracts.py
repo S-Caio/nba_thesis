@@ -125,3 +125,52 @@ def test_contract_update_ignores_players_never_signed():
 
     assert np.all(state.players[:, CONTRACT_LEN] == 0)
     assert np.all(state.players[:, TEAM] == 0)
+
+
+# --- resolve_offers: the incumbent wins ties (2026-12-15) -----------------
+# Built with the current league constructor (the helpers above use an older LeagueState signature).
+
+def _offer_round(holder_terms, rival_terms, seed):
+    """Player 0 is a free agent whose Bird rights team_0 holds. team_0 offers holder_terms and team_1
+    rival_terms, both (salary, length). Returns the team id (1-indexed) he ends up on, 0 if unsigned."""
+    from free_agency.constants import BIRD_TEAM, RFA_ELIGIBLE
+    from free_agency.state import new_league_state
+    from free_agency.contracts import resolve_offers
+
+    config = LeagueConfig()
+    agents = [f"team_{i}" for i in range(config.n_teams)]
+    np.random.seed(seed)
+    state = new_league_state(config, agents)
+    state.players[0, TEAM] = 0
+    state.players[0, BIRD_TEAM] = 1        # team_0 holds his Bird rights
+    state.players[0, RFA_ELIGIBLE] = 0     # unrestricted: no offer sheet
+    for team_idx, (salary, length) in enumerate([holder_terms, rival_terms]):
+        state.offer_player[team_idx] = 0
+        state.offer_salary_idx[team_idx] = int(np.flatnonzero(config.salary_ranges == salary)[0])
+        state.offer_length_idx[team_idx] = int(np.flatnonzero(config.contract_lengths == length)[0])
+    resolve_offers(state, config, np.random.default_rng(seed))
+    return int(state.players[0, TEAM])
+
+
+def _terms_with_equal_value():
+    """Two (salary, length) pairs from the config grid with equal salary x length but different terms."""
+    config = LeagueConfig()
+    grid = [(s, l) for s in config.salary_ranges for l in config.contract_lengths if l < config.bird_only_length]
+    for a in grid:
+        for b in grid:
+            if a != b and a[0] * a[1] == b[0] * b[1]:
+                return a, b
+    pytest.skip("no two contracts of equal value on the grid")
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_incumbent_wins_equal_value(seed):
+    a, b = _terms_with_equal_value()
+    assert _offer_round(a, b, seed) == 1
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_incumbent_loses_lower_value(seed):
+    config = LeagueConfig()
+    s, l = config.salary_ranges, config.contract_lengths
+    assert _offer_round((s[1], l[0]), (s[1], l[1]), seed) == 2

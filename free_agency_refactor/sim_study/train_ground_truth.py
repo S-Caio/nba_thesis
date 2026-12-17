@@ -10,6 +10,7 @@ from ray.rllib.algorithms.ppo import PPOConfig
 from ray.tune.registry import register_env
 from ray.rllib.env.wrappers.pettingzoo_env import ParallelPettingZooEnv
 import psutil, os
+import ray
 
 from training_utils.nn import FreeAgencyMaskedModel
 
@@ -23,6 +24,10 @@ ModelCatalog.register_custom_model("free_agency_masked_model", FreeAgencyMaskedM
 
 if __name__ == "__main__":
     ITER = 10_000
+
+    # Give Ray only the cores SLURM allocated: by default it sees every core on the node and starts one idle
+    # worker per core (~45 MB each, ~12 GB on a 256-core node). No dashboard (~1 GB).
+    ray.init(num_cpus=len(os.sched_getaffinity(0)), include_dashboard=False)
 
     # Setting ground-truth parameters
     params = ParameterHolder(

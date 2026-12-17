@@ -14,7 +14,7 @@ mean over all episodes, and the shaded band / dashed line is the real NBA over t
 (2006-07 to 2017-18, the seasons the talent and exit models are fit on)
 where a comparable number exists.
 
-Usage:  python eval_scripts/plot_league.py [--data generated_data/eval]
+Usage:  python eval_scripts/plot_league.py [--data generated_data/eval] [--out <plot folder>]
 """
 import argparse
 import datetime
@@ -33,7 +33,10 @@ from plotnine import (aes, annotate, element_text, facet_wrap, geom_abline, geom
 project_root = Path(__file__).resolve().parent.parent
 _ap = argparse.ArgumentParser()
 _ap.add_argument("--data", default=str(project_root / "generated_data/eval"))
-DATA = Path(_ap.parse_args().data)
+_ap.add_argument("--out", help="plot folder (default: eval_scripts/generated_plots/<yy_mm_dd>)",
+                 default=str(project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d")))
+_args = _ap.parse_args()
+DATA = Path(_args.data)
 REAL = project_root.parent / "initial_code/data/processed/nba_team_historical_percentiles.csv"
 REAL_RAPM = project_root.parent / "initial_code/data/processed/own_rapm_entries.csv"
 REAL_SEASONS = ("2006-07", "2017-18")   # estimation window of the talent / exit models
@@ -42,7 +45,7 @@ REAL_LABEL = "real NBA 2006-18"
 FRANCHISE = {"Seattle SuperSonics": "Oklahoma City Thunder", "New Jersey Nets": "Brooklyn Nets",
              "New Orleans/Oklahoma City Hornets": "New Orleans Pelicans", "New Orleans Hornets": "New Orleans Pelicans",
              "Charlotte Bobcats": "Charlotte Hornets", "Los Angeles Clippers": "LA Clippers"}
-OUT = project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d")
+OUT = Path(_args.out)
 
 N_TRACES = 100           # episodes drawn as thin lines
 BANDWIDTH = 0.02         # fixed KDE bandwidth for win% densities (as in monte_carlo_diagnostics.py)
@@ -228,6 +231,8 @@ save(p, "calibration", "season_wins_vs_expected", width=11, height=5)
 binomial_sd = np.sqrt((ts["exp_wins_true"] * (1 - ts["exp_wins_true"] / GAMES)).mean())
 print(f"\nCalibration: season R^2 {r2.round(3).to_dict()}; sd(wins - expected | true) = "
       f"{(ts['wins'] - ts['exp_wins_true']).std():.2f} (binomial approx. {binomial_sd:.2f})")
+print(f"sd of win% within a league-season: sim {ts.groupby(['episode', 'season'])['win_pct'].std().mean():.3f}, "
+      f"real {real.groupby('Season')['WinPCT'].std().mean():.3f}")
 
 # ===============================================================================================================
 # 5. Talent evolution

@@ -81,33 +81,40 @@ def draft_lottery(type = "old"):
     """
     NBA-style weighted lottery for the 14 non-playoff teams. Seed 0 is the
     worst record (best odds); seed 13 the best of the lottery teams.
-    Top 4 picks are drawn via weighted sampling without replacement,
-    renormalizing after each draw. Picks 5-14 follow seed order.
+    The lottery picks are drawn by weighted sampling without replacement, renormalizing after each draw (= the
+    NBA's rule of redrawing a combination that belongs to a team already drawn). The rest follow seed order.
+    "old" (1994-2018): 3 lottery picks, worst team 25% at #1 and no lower than 4th.
+    "curr" (2019-): 4 lottery picks, worst three 14% each at #1, worst team no lower than 5th.
+    Fix 2026-12-17: "old" drew 4 picks, a mix of the two systems.
     """
     if type == "old":
         weights = np.array([
                     250, 199, 156, 119, 88, 63, 43,
                     28, 17, 11, 8, 7, 6, 5
                 ], dtype=float)
+        n_lottery_picks = 3
     elif type == "curr":
         weights = np.array([
             140, 140, 140, 125, 105, 90, 75,
             60, 45, 30, 20, 15, 10, 5
         ], dtype=float)
+        n_lottery_picks = 4
+    else:
+        raise ValueError(f"draft_lottery: unknown type {type!r}")
 
     remaining = list(range(14))
     remaining_weights = weights.copy()
-    top4 = []
+    lottery_winners = []
 
-    for _ in range(4):
+    for _ in range(n_lottery_picks):
         probs = remaining_weights / remaining_weights.sum()
         winner_idx = np.random.choice(len(remaining), p=probs)
         winner = remaining.pop(winner_idx)
-        top4.append(winner)
+        lottery_winners.append(winner)
         remaining_weights = np.delete(remaining_weights, winner_idx)
 
     rest = sorted(remaining)
-    draft_order = top4 + rest
+    draft_order = lottery_winners + rest
     order_dict = {seed: pick + 1 for pick, seed in enumerate(draft_order)}
 
     return draft_order, order_dict

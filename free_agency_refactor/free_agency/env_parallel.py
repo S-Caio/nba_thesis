@@ -31,7 +31,7 @@ class FreeAgencyEnv(ParallelEnv):
     metadata = {"render_modes": ["human"], "name": "nba_free_agency_v1"}
 
     def __init__(self, render_mode=None, config: LeagueConfig | None = None, 
-                 parameters: ParameterHolder | None = None, persist_params = True):
+                 parameters: ParameterHolder | None = None, persist_params = True, observe_params = False):
         self.config = config or LeagueConfig()
         self.possible_agents = [f"team_{i}" for i in range(self.config.n_teams)]
         self.agents = [f"team_{i}" for i in range(self.config.n_teams)]
@@ -58,6 +58,9 @@ class FreeAgencyEnv(ParallelEnv):
 
         self.persist_params = persist_params # Basically whether to change parameters at every reset or not
         self.parameters = ParameterHolder() if parameters is None else parameters
+        # 2026-12-15: when True, the structural parameters (kappa_wins, playoff_bonus, tax_multiplier) are
+        # observed, so one policy can condition on them. Use with persist_params=False (a new draw per episode).
+        self.observe_params = observe_params
         
 
         # self.max_moves = 1_000
@@ -87,6 +90,9 @@ class FreeAgencyEnv(ParallelEnv):
                 "win_pct_history": Box(low=0, high=1, shape=(HISTORY_WINDOW,), dtype=np.float32),
                 "rating_history": Box(low=-np.inf, high=np.inf, shape=(HISTORY_WINDOW,), dtype=np.float32),
                 "cap_projection" : Box(low = 0, high = np.inf, shape = (CAP_HORIZON, ), dtype = np.float32),  # $M committed
+                # [kappa_wins, playoff_bonus, tax_multiplier], real units; only with observe_params
+                **({"structural_params": Box(low=-np.inf, high=np.inf, shape=(3,), dtype=np.float32)}
+                   if self.observe_params else {}),
             })
 
     @functools.lru_cache(maxsize = None)
@@ -100,7 +106,7 @@ class FreeAgencyEnv(ParallelEnv):
         print(f"Current Market Free Agents: {np.sum(self.league.players[:, 1] == 0)}")
 
     def observe(self, agent):
-        return {
+        obs = {
             "action_mask": make_action_mask(self.league, self.config, agent, self.free_agents, self.free_agent_mapping),
             "phase" : self.league.phase,
             "games_played_pct" : np.array([self.league.team_pct_played[agent]], dtype = np.float32),
@@ -120,6 +126,10 @@ class FreeAgencyEnv(ParallelEnv):
             "rating_history": self.league.team_rating_history[agent],
             "cap_projection" : compute_cap_projection(self.league, agent, CAP_HORIZON).astype(np.float32)
         }
+        if self.observe_params:
+            p = self.parameters
+            obs["structural_params"] = np.array([p.kappa_wins, p.playoff_bonus, p.tax_multiplier], dtype=np.float32)
+        return obs
 
     def _observed_players(self, rows, ids, agent):
         """Player rows as `agent` sees them (used for both the free-agent market and its own roster): true
@@ -179,11 +189,13 @@ class FreeAgencyEnv(ParallelEnv):
 
         self.full_draft_order = self.possible_agents[:]
 
-        observations = {agent : self.observe(agent) for agent in self.agents}
-        infos = {agent: {} for agent in self.agents}
-
+        # Draw before the first observation: with observe_params it must show this episode's draw.
+        # Drawn only here, so the parameters are constant within an episode.
         if self.persist_params == False:
             self.parameters = draw_new_parameters(seed)
+
+        observations = {agent : self.observe(agent) for agent in self.agents}
+        infos = {agent: {} for agent in self.agents}
 
         # self._agent_selector = AgentSelector(self.agents)
         # self.agent_selection = self._agent_selector.next()

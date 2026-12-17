@@ -11,7 +11,7 @@ lines: per quantile, the mean over the real seasons (dashed) and the min-max ove
 
 Optional `panel` column in the data: one facet per value (e.g. raw vs recentred); the real reference repeats in each.
 
-Used by eval_scripts/plot_league.py and sim_study/analyse_episode_data_gt.py.
+Used by eval_scripts/plot_league.py.
 """
 import pandas as pd
 from plotnine import (aes, facet_wrap, geom_hline, geom_line, geom_rect, geom_ribbon, geom_text, ggplot, labs,

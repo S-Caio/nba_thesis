@@ -14,7 +14,7 @@ occupant of the row).
 contract_len is the number of seasons left including the current one, so contract_len == 1 at the snapshot of
 season s means the contract expires after season s (contracts.contract_update), and the team holds Bird rights.
 
-Usage:  python eval_scripts/plot_contracts.py [--data generated_data/eval]
+Usage:  python eval_scripts/plot_contracts.py [--data generated_data/eval] [--out <plot folder>]
 """
 import argparse
 import datetime
@@ -31,9 +31,12 @@ from plotnine import (aes, facet_wrap, geom_col, geom_errorbar, geom_line, geom_
 project_root = Path(__file__).resolve().parent.parent
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default=str(project_root / "generated_data/eval"))
-DATA = Path(ap.parse_args().data)
+ap.add_argument("--out", help="plot folder (default: eval_scripts/generated_plots/<yy_mm_dd>)",
+                default=str(project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d")))
+_args = ap.parse_args()
+DATA = Path(_args.data)
 REAL_CONTRACTS = project_root.parent / "initial_code/data/processed/contract_data_merged_cleaned.csv"
-OUT = project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d") / "contracts"
+OUT = Path(_args.out) / "contracts"
 OUT.mkdir(parents=True, exist_ok=True)
 SIM_COLOR, REAL_COLOR = "#08306B", "#C0392B"
 TIERS = ([0, 30, 90, 300, np.inf], ["top 30", "31-90", "91-300", "301+"])

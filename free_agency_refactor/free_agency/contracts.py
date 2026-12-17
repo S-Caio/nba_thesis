@@ -282,8 +282,10 @@ def submit_offer(state, config, agent, action, free_agent_mapping) -> bool:
 def resolve_offers(state: LeagueState, config: LeagueConfig, rng: np.random.Generator) -> None:
     """
     Called once per round (all teams have acted). Each player goes to
-    the highest bidder; ties broken randomly. Losing offers are simply
-    discarded -- the team's turn was spent, nothing else happens.
+    the highest bidder (salary x length). Ties: the incumbent (the team holding
+    his Bird rights) wins (user decision 2026-12-15); other ties are broken
+    randomly. Losing offers are simply discarded -- the team's turn was spent,
+    nothing else happens.
     """
     made = state.offer_player >= 0
     if not np.any(made):
@@ -296,9 +298,10 @@ def resolve_offers(state: LeagueState, config: LeagueConfig, rng: np.random.Gene
     guaranteed_value = salaries * lengths
 
 
-    # Sort by salary desc; random float as tiebreak. Cheap: len == n_teams.
+    # Sort by value desc; among equal values the incumbent (Bird holder) first, then a random float.
+    is_incumbent = state.players[player_ids, BIRD_TEAM] == team_idxs + 1
     tiebreak = rng.random(len(team_idxs))
-    order = np.lexsort((tiebreak, -guaranteed_value))
+    order = np.lexsort((tiebreak, ~is_incumbent, -guaranteed_value))   # False (incumbent) sorts first
 
     signed_players = set()
     for i in order:

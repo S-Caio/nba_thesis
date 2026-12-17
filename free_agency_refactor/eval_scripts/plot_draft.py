@@ -15,7 +15,7 @@ draftee leaves the league are absent (they add nothing to the sum and are not in
 Picks 1-5 are shown on their own, later picks are binned. Points are the mean over draftees, bars the
 10th-90th percentile of draftee outcomes.
 
-Usage:  python eval_scripts/plot_draft.py [--data generated_data/eval]
+Usage:  python eval_scripts/plot_draft.py [--data generated_data/eval] [--out <plot folder>]
 """
 import argparse
 import datetime
@@ -31,8 +31,11 @@ from plotnine import aes, geom_errorbar, geom_point, ggplot, labs, theme_minimal
 project_root = Path(__file__).resolve().parent.parent
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default=str(project_root / "generated_data/eval"))
-DATA = Path(ap.parse_args().data)
-OUT = project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d") / "draft"
+ap.add_argument("--out", help="plot folder (default: eval_scripts/generated_plots/<yy_mm_dd>)",
+                default=str(project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d")))
+_args = ap.parse_args()
+DATA = Path(_args.data)
+OUT = Path(_args.out) / "draft"
 OUT.mkdir(parents=True, exist_ok=True)
 SIM_COLOR = "#08306B"
 WINDOW = 4   # seasons after the draft, = LeagueConfig.rookie_contract_len

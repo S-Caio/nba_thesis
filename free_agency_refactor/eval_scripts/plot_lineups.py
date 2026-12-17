@@ -10,7 +10,7 @@ choice costs. (It replaces the old pct_strength, a ratio of ratings that blows u
 
 Note: at a season's first pick (step 0) win_pct_before is still LAST season's final record.
 
-Usage:  python eval_scripts/plot_lineups.py [--data generated_data/eval]
+Usage:  python eval_scripts/plot_lineups.py [--data generated_data/eval] [--out <plot folder>]
 """
 import argparse
 import datetime
@@ -27,8 +27,11 @@ from plotnine import (aes, facet_wrap, geom_boxplot, geom_col, geom_errorbar, ge
 project_root = Path(__file__).resolve().parent.parent
 ap = argparse.ArgumentParser()
 ap.add_argument("--data", default=str(project_root / "generated_data/eval"))
-DATA = Path(ap.parse_args().data)
-OUT = project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d") / "lineups"
+ap.add_argument("--out", help="plot folder (default: eval_scripts/generated_plots/<yy_mm_dd>)",
+                default=str(project_root / "eval_scripts/generated_plots" / datetime.date.today().strftime("%y_%m_%d")))
+_args = ap.parse_args()
+DATA = Path(_args.data)
+OUT = Path(_args.out) / "lineups"
 OUT.mkdir(parents=True, exist_ok=True)
 COLOR = "#08306B"
 FLAT = 0.5

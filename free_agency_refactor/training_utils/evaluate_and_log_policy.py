@@ -44,8 +44,9 @@ def _compute_greedy_actions(rl_module, obs_dict, device):
 
 
 def evaluate_and_log_policy(
-    algo, iteration, csv_path="evaluation_win_pct.csv", n_seasons=10, n_trajectories=5
+    algo, iteration, csv_path="evaluation_win_pct.csv", n_seasons=10, n_trajectories=5, env_kwargs=None
 ):
+    """env_kwargs: extra FreeAgencyEnv arguments, e.g. observe_params=True for FreeAgencyParamModel."""
     from free_agency.constants import LeagueConfig
 
     # Pull the RLModule once (it's the same shared module for every agent
@@ -65,7 +66,7 @@ def evaluate_and_log_policy(
     for traj in range(n_trajectories):
         eval_config = LeagueConfig()
         eval_config.n_seasons = n_seasons
-        eval_env = FreeAgencyEnv(config=eval_config)  # raw parallel env, not wrapped
+        eval_env = FreeAgencyEnv(config=eval_config, **(env_kwargs or {}))  # raw parallel env, not wrapped
         obs, infos = eval_env.reset()
 
         last_season = 0

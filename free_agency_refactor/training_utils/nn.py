@@ -171,3 +171,54 @@ class FreeAgencyMaskedModel(TorchRLModule, ValueFunctionAPI):
     def compute_values(self, batch, embeddings=None):
         _, t, _ = self._encode(batch)
         return self.value_layer(t).squeeze(-1)
+
+
+# --- Structural parameters (2026-12-15) -------------------------------------------------------------------
+# Scaling of obs["structural_params"] = [kappa_wins, playoff_bonus, tax_multiplier], matched to the priors in
+# free_agency/parameters.py (draw_new_parameters). APPROXIMATION / FLAG: if those priors change, change these too.
+#   kappa_wins ~ N(1, 1.5)               -> (x - 1) / 1.5
+#   playoff_bonus ~ Beta(1, 2)           -> (x - 1/3) / 0.236   (sd = sqrt(2 / 36))
+#   tax_multiplier ~ lognormal(0, 0.5)   -> log(x) / 0.5
+# Each is then mean 0, sd 1 under its prior.
+KAPPA_CENTRE, KAPPA_SCALE = 1.0, 1.5
+BONUS_CENTRE, BONUS_SCALE = 1.0 / 3.0, float(np.sqrt(2.0 / 36.0))
+TAX_LOG_SCALE = 0.5
+
+
+def scale_structural_params(p):
+    """(B, 3) raw [kappa_wins, playoff_bonus, tax_multiplier] -> (B, 3), each about unit scale under the prior."""
+    p = p.float()
+    return torch.stack([(p[:, 0] - KAPPA_CENTRE) / KAPPA_SCALE,
+                        (p[:, 1] - BONUS_CENTRE) / BONUS_SCALE,
+                        torch.log(p[:, 2]) / TAX_LOG_SCALE], dim=-1)
+
+
+class FreeAgencyParamModel(FreeAgencyMaskedModel):
+    """FreeAgencyMaskedModel that also reads the structural parameters (env flag observe_params=True).
+
+    The three scaled parameters are concatenated to the trunk input, next to the market and roster summaries:
+        t = trunk([mean e_i, mean r_j, team features, scaled params])
+    so they reach the offer scorer, the pass / lineup head and the value head through t. Everything else is the
+    parent network unchanged."""
+
+    N_PARAMS = 3
+
+    def setup(self):
+        super().setup()
+        first, second = self.trunk[0], self.trunk[2]
+        self.trunk = nn.Sequential(
+            nn.Linear(first.in_features + self.N_PARAMS, first.out_features),
+            nn.LeakyReLU(),
+            second,
+            nn.LeakyReLU(),
+        )
+
+    def _encode(self, batch):
+        obs = batch[Columns.OBS]
+        emb, market_summary = self._embed(obs["free_agents"])
+        _, roster_summary = self._embed(obs["my_team"])
+        team_feat = self.team_encoder(self._scaled_team(obs))
+        params = scale_structural_params(obs["structural_params"])
+
+        t = self.trunk(torch.cat([market_summary, roster_summary, team_feat, params], dim=-1))
+        return emb, t, obs["action_mask"].float()

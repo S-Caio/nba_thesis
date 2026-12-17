@@ -67,9 +67,20 @@ def age_curve(age):
         return 2.0 * np.exp(-0.03 * (27 - age))
     return 2.0 * np.exp(-0.03 * (age - 27))
 
+WIN_PCT_FLOOR = 1 / 82   # GUARD (2026-12-17): for kappa < 0 the Box-Cox win reward -> -inf as win pct -> 0
+
+
 def reward_func(win_pct, made_playoffs, playoff_bonus, kappa):
-    # position_reward = np.exp(-kappa * (position- 1))
-    win_reward = win_pct ** kappa
+    """Season reward before the tax: Box-Cox win term + playoff bonus (user decision 2026-12-17; was win_pct**kappa).
+
+    win term = ((2w)^kappa - 1) / (2 kappa). It is 0 with slope 1 at w = .500 for every kappa, which sets the reward's
+    scale: one unit = one unit of win pct at the .500 margin (one win = 1/82). kappa sets only the curvature (the
+    value of a win at w2 relative to w1 is (w2/w1)^(kappa - 1)); kappa = 1 gives w - 0.5, kappa -> 0 gives log(2w)/2.
+    GUARD: w is floored at 1/82 (one win), so a winless season stays finite for kappa < 0; for kappa > 0 the floor
+    changes only a 0-82 season, negligibly."""
+    log_x = np.log(2.0 * max(win_pct, WIN_PCT_FLOOR))
+    # expm1(kappa log x) / kappa is (x^kappa - 1) / kappa, numerically stable near kappa = 0; the limit is log x
+    win_reward = 0.5 * (np.expm1(kappa * log_x) / kappa if kappa != 0 else log_x)
     playoff_reward = playoff_bonus if made_playoffs else 0.0
     return win_reward + playoff_reward 
 

@@ -1176,6 +1176,36 @@ And the overall talent in the cohort keeps rising, which is not exactly what I w
 
 I will try joint estimation of the talent and player exit model.  I hope this helps a little. 
 
+== December 14, 2026
+
+More (incremental) progress. We can start with the player evolution model, which has been a big topic as of late. I tried join estimation but it didn't help the model much, so the simpler two-step estimation is what I ended up going with. 
+
+After many tests, I found out that the largest culprit for that general increase in ratings was the unsigned player pool. This is because we essentially have no data on unsigned players, so we can't properly calibrate their ratings, meaning they have to come from my signed player pool. This was leading to drift in the overall distribution, as they were too good. Adding on to this, the player exit model was miscalibrated, with way too many top-30 players exiting the league (which should be a near-impossibility in real life). So the changes that ensued are:
+- Added possessions to player exit model. This helped calibration a lot, so top 30 players weren't randomly exiting.
+- The change above meant that possessions had to be well-calibrated to the real NBA. The median lineup template I was running wasn't suitable for this because even the worst players got too many possessions. So I:
+  - Expanded to 15 players
+  - Changed the template to calculate _mean_ per minutes-rank instead of median.
+
+After that change I started to have some more problems with contracts; the 5-year option didn't seem to be working all that well anymore. Thus, there was way too much player movement again. So I instituted restricted free agency (RFA) with an additional round where incumbent teams could choose to match contracts. Initially, this was for all contracts, unlike the real NBA. I also added a rule to the mask to replicate real NBA contracts where minimum contracts can be at most 2 years.
+
+The results were quite interesting! Look at the re-signing rate:
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/26_12_14/contracts/expiring_by_belief_tier.pdf"),
+  caption: [$theta$ belief rank and outcomes from free-agency]
+)
+
+So now there is the _opposite_ problem! The league stays the same for way too long! Interesting, right? Either way, this was an encouraging sign. The rank correlation coefficient between teams in different seasons, which was perpetually lower than in the real NBA, turned out to finally get within the right range:
+
+#figure(
+  image("../free_agency_refactor/eval_scripts/generated_plots/26_12_14/win_pct/rank_persistence.pdf"),
+  caption: [Rank persistence between seasons in the simulation (blue) versus the range observed during the 2006-07 to 2017-18 training period.]
+)
+
+How beautiful! 
+
+To address the over-sticky nature of the free agency market I now made RFA available only for rookies. That should also increase their attractiveness... Let's check what happens tomorrow.
+
 #pagebreak()
 
 
